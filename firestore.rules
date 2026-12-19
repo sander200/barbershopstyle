@@ -1,0 +1,545 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Global Safety Net (Default Deny)
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // =========================================================================
+    // Global Primitives & Identity Helpers
+    // =========================================================================
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerifiedUser() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function isMasterAdmin() {
+      return isVerifiedUser() && request.auth.token.email == 'beisander2@gmail.com';
+    }
+
+    function isBootstrappedAdmin() {
+      return isMasterAdmin();
+    }
+
+    function isAdmin() {
+      return isMasterAdmin() || (
+        isVerifiedUser() &&
+        exists(/databases/$(database)/documents/staffMembers/$(request.auth.uid)) &&
+        get(/databases/$(database)/documents/staffMembers/$(request.auth.uid)).data.active == true &&
+        get(/databases/$(database)/documents/staffMembers/$(request.auth.uid)).data.role == 'admin'
+      );
+    }
+
+    function isStaff() {
+      return isAdmin() || (
+        isVerifiedUser() &&
+        exists(/databases/$(database)/documents/staffMembers/$(request.auth.uid)) &&
+        get(/databases/$(database)/documents/staffMembers/$(request.auth.uid)).data.active == true &&
+        get(/databases/$(database)/documents/staffMembers/$(request.auth.uid)).data.role in ['doctor', 'admin']
+      );
+    }
+
+    // =========================================================================
+    // Validation Blueprints (Anti-Update-Gap & Boundary Guards)
+    // =========================================================================
+    function isValidClinicSettings(data) {
+      return data.keys().hasAll([
+          'clinicName', 'tagline', 'address', 'city', 'openingHours',
+          'receptionWhatsapp', 'whatsappDefaultMessage', 'telemedicineInstructions', 'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'clinicName', 'tagline', 'address', 'city', 'openingHours',
+          'receptionWhatsapp', 'whatsappDefaultMessage', 'telemedicineInstructions',
+          'zoomMeetingUrl', 'updatedAt'
+        ]) &&
+        data.clinicName is string && data.clinicName.size() >= 2 && data.clinicName.size() <= 100 &&
+        data.tagline is string && data.tagline.size() <= 180 &&
+        data.address is string && data.address.size() <= 180 &&
+        data.city is string && data.city.size() <= 80 &&
+        data.openingHours is string && data.openingHours.size() <= 120 &&
+        data.receptionWhatsapp is string && data.receptionWhatsapp.size() >= 8 && data.receptionWhatsapp.size() <= 20 &&
+        data.receptionWhatsapp.matches('^[0-9+()\\-\\s]+$') &&
+        data.whatsappDefaultMessage is string && data.whatsappDefaultMessage.size() <= 300 &&
+        data.telemedicineInstructions is string && data.telemedicineInstructions.size() <= 500 &&
+        (!('zoomMeetingUrl' in data) || (data.zoomMeetingUrl is string && data.zoomMeetingUrl.size() <= 200)) &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidProfessional(data) {
+      return data.keys().hasAll([
+          'name', 'specialty', 'crm', 'bio', 'avatarUrl',
+          'telemedicineEnabled', 'consultationDurationMin', 'availableHours',
+          'active', 'createdAt', 'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'name', 'specialty', 'crm', 'bio', 'avatarUrl',
+          'telemedicineEnabled', 'consultationDurationMin', 'availableHours',
+          'active', 'createdAt', 'updatedAt'
+        ]) &&
+        data.name is string && data.name.size() >= 2 && data.name.size() <= 100 &&
+        data.specialty is string && data.specialty.size() >= 2 && data.specialty.size() <= 80 &&
+        data.crm is string && data.crm.size() >= 3 && data.crm.size() <= 30 &&
+        data.bio is string && data.bio.size() <= 400 &&
+        data.avatarUrl is string && data.avatarUrl.size() <= 300 &&
+        data.telemedicineEnabled is bool &&
+        data.consultationDurationMin is number && data.consultationDurationMin >= 10 && data.consultationDurationMin <= 180 &&
+        data.availableHours is list && data.availableHours.size() >= 1 && data.availableHours.size() <= 16 &&
+        data.availableHours[0] is string && data.availableHours[0].size() == 5 &&
+        data.active is bool &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidAccessKey(data) {
+      return data.keys().hasAll([
+          'label', 'keyHint', 'allowedEmail', 'role', 'professionalId',
+          'active', 'createdByUid', 'createdAt', 'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'label', 'keyHint', 'allowedEmail', 'role', 'tokenPurpose', 'professionalId',
+          'active', 'singleUse', 'expiresAt', 'usedByUid', 'createdByUid', 'createdAt', 'updatedAt'
+        ]) &&
+        data.label is string && data.label.size() >= 2 && data.label.size() <= 80 &&
+        data.keyHint is string && data.keyHint.size() >= 2 && data.keyHint.size() <= 24 &&
+        data.allowedEmail is string && data.allowedEmail.size() >= 1 && data.allowedEmail.size() <= 120 &&
+        data.role in ['doctor', 'admin'] &&
+        (!('tokenPurpose' in data) || data.tokenPurpose in ['access', 'recovery']) &&
+        data.professionalId is string && data.professionalId.size() <= 128 &&
+        (data.professionalId == '' || isValidId(data.professionalId)) &&
+        data.active is bool &&
+        (!('singleUse' in data) || data.singleUse is bool) &&
+        (!('expiresAt' in data) || data.expiresAt is timestamp) &&
+        (!('usedByUid' in data) || (data.usedByUid is string && data.usedByUid.size() <= 128)) &&
+        data.createdByUid is string && data.createdByUid.size() >= 1 && data.createdByUid.size() <= 128 &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isAccessKeyUsable(keyData) {
+      return keyData.active == true &&
+        (!('expiresAt' in keyData) || request.time < keyData.expiresAt) &&
+        (keyData.allowedEmail == '*' || keyData.allowedEmail == request.auth.token.email);
+    }
+
+    function isValidStaffMember(data) {
+      return data.keys().hasAll([
+          'uid', 'email', 'displayName', 'role', 'professionalId',
+          'accessKeyHash', 'active', 'createdAt', 'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'uid', 'email', 'displayName', 'role', 'professionalId',
+          'accessKeyHash', 'active', 'createdAt', 'updatedAt'
+        ]) &&
+        data.uid is string && data.uid.size() >= 1 && data.uid.size() <= 128 &&
+        data.email is string && data.email.size() >= 3 && data.email.size() <= 120 &&
+        data.displayName is string && data.displayName.size() >= 2 && data.displayName.size() <= 100 &&
+        data.role in ['doctor', 'admin'] &&
+        data.professionalId is string && data.professionalId.size() <= 128 &&
+        (data.professionalId == '' || isValidId(data.professionalId)) &&
+        data.accessKeyHash is string && data.accessKeyHash.size() >= 16 && data.accessKeyHash.size() <= 128 &&
+        isValidId(data.accessKeyHash) &&
+        data.active is bool &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidBookedSlot(data) {
+      return data.keys().hasAll([
+          'professionalId', 'date', 'time', 'patientUid',
+          'appointmentId', 'status', 'createdAt', 'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'professionalId', 'date', 'time', 'patientUid',
+          'appointmentId', 'status', 'blockReason', 'createdAt', 'updatedAt'
+        ]) &&
+        isValidId(data.professionalId) &&
+        data.date is string && data.date.size() == 10 && data.date.matches('^[0-9]{4}-[0-9]{2}-[0-9]{2}$') &&
+        data.time is string && data.time.size() == 5 && data.time.matches('^[0-9]{2}:[0-9]{2}$') &&
+        data.patientUid is string && data.patientUid.size() >= 1 && data.patientUid.size() <= 128 &&
+        isValidId(data.appointmentId) &&
+        data.status in ['reserved', 'cancelled', 'blocked'] &&
+        (!('blockReason' in data) || (data.blockReason is string && data.blockReason.size() <= 120)) &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidTriage(triage) {
+      return triage is map &&
+        triage.keys().hasAll([
+          'chiefComplaint', 'symptomDuration', 'painLevel', 'allergies',
+          'medications', 'comorbidities', 'bloodPressure', 'temperature',
+          'additionalNotes', 'consentAccepted'
+        ]) &&
+        triage.keys().hasOnly([
+          'chiefComplaint', 'symptomDuration', 'painLevel', 'allergies',
+          'medications', 'comorbidities', 'bloodPressure', 'temperature',
+          'additionalNotes', 'consentAccepted'
+        ]) &&
+        triage.chiefComplaint is string && triage.chiefComplaint.size() <= 500 &&
+        triage.symptomDuration is string && triage.symptomDuration.size() <= 80 &&
+        triage.painLevel is number && triage.painLevel >= 0 && triage.painLevel <= 10 &&
+        triage.allergies is string && triage.allergies.size() <= 300 &&
+        triage.medications is string && triage.medications.size() <= 300 &&
+        triage.comorbidities is string && triage.comorbidities.size() <= 300 &&
+        triage.bloodPressure is string && triage.bloodPressure.size() <= 30 &&
+        triage.temperature is string && triage.temperature.size() <= 20 &&
+        triage.additionalNotes is string && triage.additionalNotes.size() <= 600 &&
+        triage.consentAccepted is bool;
+    }
+
+    function isValidAppointment(data) {
+      return data.keys().hasAll([
+          'protocol', 'patientUid', 'patientName', 'patientEmail', 'patientWhatsapp',
+          'patientBirthDate', 'professionalId', 'professionalName', 'specialty',
+          'date', 'time', 'modality', 'status', 'triageCompleted', 'triage',
+          'clinicalNotes', 'prescriptionSummary', 'whatsappSessionStartedAt',
+          'createdAt', 'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'protocol', 'patientUid', 'patientName', 'patientEmail', 'patientWhatsapp',
+          'patientBirthDate', 'professionalId', 'professionalName', 'specialty',
+          'date', 'time', 'modality', 'status', 'triageCompleted', 'triage',
+          'diagnosis', 'clinicalNotes', 'prescriptionSummary', 'whatsappSessionStartedAt',
+          'reminderSentAt', 'zoomMeetingUrl', 'createdAt', 'updatedAt'
+        ]) &&
+        data.protocol is string && data.protocol.size() >= 4 && data.protocol.size() <= 24 &&
+        data.protocol.matches('^[A-Z0-9\\-]+$') &&
+        data.patientUid is string && data.patientUid.size() >= 1 && data.patientUid.size() <= 128 &&
+        data.patientName is string && data.patientName.size() >= 2 && data.patientName.size() <= 100 &&
+        data.patientEmail is string && data.patientEmail.size() >= 3 && data.patientEmail.size() <= 120 &&
+        data.patientWhatsapp is string && data.patientWhatsapp.size() >= 8 && data.patientWhatsapp.size() <= 20 &&
+        data.patientWhatsapp.matches('^[0-9+()\\-\\s]+$') &&
+        data.patientBirthDate is string && data.patientBirthDate.size() <= 10 &&
+        isValidId(data.professionalId) &&
+        data.professionalName is string && data.professionalName.size() >= 2 && data.professionalName.size() <= 100 &&
+        data.specialty is string && data.specialty.size() >= 2 && data.specialty.size() <= 80 &&
+        data.date is string && data.date.size() == 10 && data.date.matches('^[0-9]{4}-[0-9]{2}-[0-9]{2}$') &&
+        data.time is string && data.time.size() == 5 && data.time.matches('^[0-9]{2}:[0-9]{2}$') &&
+        data.modality in ['presencial', 'telemedicina'] &&
+        data.status in ['scheduled', 'triage_completed', 'in_progress', 'completed', 'cancelled'] &&
+        data.triageCompleted is bool &&
+        isValidTriage(data.triage) &&
+        (data.triageCompleted == false || (data.triage.consentAccepted == true && data.triage.chiefComplaint.size() >= 3)) &&
+        (data.status != 'triage_completed' || data.triageCompleted == true) &&
+        (!('diagnosis' in data) || (data.diagnosis is string && data.diagnosis.size() <= 300)) &&
+        data.clinicalNotes is string && data.clinicalNotes.size() <= 2000 &&
+        data.prescriptionSummary is string && data.prescriptionSummary.size() <= 1000 &&
+        data.whatsappSessionStartedAt is string && data.whatsappSessionStartedAt.size() <= 40 &&
+        (!('reminderSentAt' in data) || (data.reminderSentAt is string && data.reminderSentAt.size() <= 40)) &&
+        (!('zoomMeetingUrl' in data) || (data.zoomMeetingUrl is string && data.zoomMeetingUrl.size() <= 200)) &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidTokenRequest(data) {
+      return data.keys().hasAll([
+          'requesterUid', 'requesterName', 'requesterEmail', 'purpose',
+          'note', 'targetAdminEmail', 'status', 'emailDelivered', 'createdAt', 'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'requesterUid', 'requesterName', 'requesterEmail', 'purpose',
+          'note', 'targetAdminEmail', 'status', 'emailDelivered', 'createdAt', 'updatedAt'
+        ]) &&
+        data.requesterUid is string && data.requesterUid.size() >= 1 && data.requesterUid.size() <= 128 &&
+        data.requesterName is string && data.requesterName.size() >= 2 && data.requesterName.size() <= 100 &&
+        data.requesterEmail is string && data.requesterEmail.size() >= 3 && data.requesterEmail.size() <= 120 &&
+        data.purpose in ['access', 'recovery'] &&
+        data.note is string && data.note.size() <= 300 &&
+        data.targetAdminEmail == 'beisander2@gmail.com' &&
+        data.status in ['pending', 'issued', 'dismissed'] &&
+        data.emailDelivered is bool &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    // =========================================================================
+    // Collection Rules
+    // =========================================================================
+
+    // 1. Clinic Public Settings (single doc: default)
+    match /clinicSettings/{clinicId} {
+      allow get: if isValidId(clinicId) && clinicId == 'default';
+      allow list: if false;
+      allow create: if isVerifiedUser() &&
+        isValidId(clinicId) &&
+        clinicId == 'default' &&
+        isValidClinicSettings(incoming()) &&
+        incoming().updatedAt == request.time &&
+        isAdmin();
+      allow update: if isVerifiedUser() &&
+        isValidId(clinicId) &&
+        clinicId == 'default' &&
+        isValidClinicSettings(incoming()) &&
+        incoming().updatedAt == request.time &&
+        isAdmin() &&
+        incoming().diff(existing()).affectedKeys().hasOnly([
+          'clinicName', 'tagline', 'address', 'city', 'openingHours',
+          'receptionWhatsapp', 'whatsappDefaultMessage', 'telemedicineInstructions',
+          'zoomMeetingUrl', 'updatedAt'
+        ]);
+      allow delete: if false;
+    }
+
+    // 2. Public Directory of Clinic Professionals (No personal PII)
+    match /professionals/{professionalId} {
+      allow get: if isValidId(professionalId) && (existing().active == true || isAdmin());
+      allow list: if existing().active == true || isAdmin();
+      allow create: if isVerifiedUser() &&
+        isValidId(professionalId) &&
+        isValidProfessional(incoming()) &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time &&
+        isAdmin();
+      allow update: if isVerifiedUser() &&
+        isValidId(professionalId) &&
+        isValidProfessional(incoming()) &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time &&
+        isAdmin() &&
+        incoming().diff(existing()).affectedKeys().hasOnly([
+          'name', 'specialty', 'crm', 'bio', 'avatarUrl',
+          'telemedicineEnabled', 'consultationDurationMin', 'availableHours', 'active', 'updatedAt'
+        ]);
+      allow delete: if isValidId(professionalId) && isAdmin();
+    }
+
+    // 3. Hashed Clinic Access Keys (Master Admin Exclusive Management + Expiration + Single-Use)
+    match /accessKeys/{keyHash} {
+      allow get: if isVerifiedUser() &&
+        isValidId(keyHash) && (
+          isMasterAdmin() || isAccessKeyUsable(existing())
+        );
+      allow list: if isMasterAdmin();
+      allow create: if isVerifiedUser() &&
+        isValidId(keyHash) &&
+        isValidAccessKey(incoming()) &&
+        incoming().createdByUid == request.auth.uid &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time &&
+        isMasterAdmin();
+      allow update: if isVerifiedUser() &&
+        isValidId(keyHash) &&
+        isValidAccessKey(incoming()) &&
+        incoming().createdByUid == existing().createdByUid &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time && (
+          (
+            isMasterAdmin() &&
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'label', 'allowedEmail', 'role', 'tokenPurpose', 'professionalId',
+              'active', 'singleUse', 'expiresAt', 'usedByUid', 'updatedAt'
+            ])
+          ) || (
+            isAccessKeyUsable(existing()) &&
+            ('singleUse' in existing()) &&
+            existing().singleUse == true &&
+            incoming().active == false &&
+            incoming().usedByUid == request.auth.uid &&
+            incoming().diff(existing()).affectedKeys().hasOnly(['active', 'usedByUid', 'updatedAt'])
+          )
+        );
+      allow delete: if isValidId(keyHash) && isMasterAdmin();
+    }
+
+    // 4. Verified Clinic Staff Members (RBAC Source of Truth)
+    match /staffMembers/{uid} {
+      allow get: if isVerifiedUser() && isValidId(uid) && (request.auth.uid == uid || isMasterAdmin());
+      allow list: if isMasterAdmin();
+      allow create: if isVerifiedUser() &&
+        isValidId(uid) &&
+        isValidStaffMember(incoming()) &&
+        incoming().uid == uid &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time && (
+          isMasterAdmin() || (
+            request.auth.uid == uid &&
+            incoming().email == request.auth.token.email &&
+            incoming().role == 'doctor' &&
+            incoming().active == true &&
+            exists(/databases/$(database)/documents/accessKeys/$(incoming().accessKeyHash)) &&
+            isAccessKeyUsable(get(/databases/$(database)/documents/accessKeys/$(incoming().accessKeyHash)).data)
+          )
+        );
+      allow update: if isVerifiedUser() &&
+        isValidId(uid) &&
+        isValidStaffMember(incoming()) &&
+        incoming().uid == existing().uid &&
+        incoming().email == existing().email &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time && (
+          isMasterAdmin() || (
+            request.auth.uid == uid &&
+            incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'updatedAt'])
+          ) || (
+            request.auth.uid == uid &&
+            incoming().role == existing().role &&
+            incoming().active == true &&
+            incoming().diff(existing()).affectedKeys().hasOnly(['accessKeyHash', 'updatedAt']) &&
+            exists(/databases/$(database)/documents/accessKeys/$(incoming().accessKeyHash)) &&
+            isAccessKeyUsable(get(/databases/$(database)/documents/accessKeys/$(incoming().accessKeyHash)).data)
+          )
+        );
+      allow delete: if isValidId(uid) && isMasterAdmin();
+    }
+
+    // 5. Booked & Blocked Time Slots (Non-PII Double-Booking & Schedule Block Guard)
+    match /bookedSlots/{slotId} {
+      allow get: if isSignedIn() && isValidId(slotId);
+      allow list: if isSignedIn() && (existing().status in ['reserved', 'blocked'] || isStaff());
+      allow create: if isSignedIn() &&
+        isValidId(slotId) &&
+        isValidBookedSlot(incoming()) &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time &&
+        exists(/databases/$(database)/documents/professionals/$(incoming().professionalId)) && (
+          // Patient or Staff reserving an appointment slot atomically
+          (
+            incoming().status == 'reserved' &&
+            (incoming().patientUid == request.auth.uid || isStaff()) &&
+            existsAfter(/databases/$(database)/documents/appointments/$(incoming().appointmentId))
+          ) ||
+          // Staff blocking a schedule slot or vacation day
+          (
+            isStaff() &&
+            incoming().status == 'blocked' &&
+            incoming().patientUid == request.auth.uid &&
+            incoming().appointmentId == 'blocked'
+          )
+        );
+      allow update: if isSignedIn() &&
+        isValidId(slotId) &&
+        isValidBookedSlot(incoming()) &&
+        incoming().professionalId == existing().professionalId &&
+        incoming().date == existing().date &&
+        incoming().time == existing().time &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time && (
+          isAdmin() || (
+            existing().status == 'reserved' &&
+            incoming().status == 'cancelled' &&
+            incoming().patientUid == existing().patientUid &&
+            incoming().appointmentId == existing().appointmentId &&
+            incoming().diff(existing()).affectedKeys().hasOnly(['status', 'updatedAt']) &&
+            (existing().patientUid == request.auth.uid || isStaff())
+          ) || (
+            isStaff() &&
+            existing().status == 'blocked' &&
+            incoming().status in ['blocked', 'cancelled'] &&
+            incoming().diff(existing()).affectedKeys().hasOnly(['status', 'blockReason', 'updatedAt'])
+          )
+        );
+      allow delete: if isSignedIn() &&
+        isValidId(slotId) &&
+        (existing().patientUid == request.auth.uid || isStaff() || isAdmin());
+    }
+
+    // 6. Appointments & Pre-Consultation Triage (Strict PII Isolation)
+    match /appointments/{appointmentId} {
+      allow get: if isSignedIn() &&
+        isValidId(appointmentId) &&
+        (existing().patientUid == request.auth.uid || isStaff() || isAdmin());
+      allow list: if isSignedIn() &&
+        (existing().patientUid == request.auth.uid || isStaff() || isAdmin());
+      allow create: if isSignedIn() &&
+        isValidId(appointmentId) &&
+        isValidAppointment(incoming()) &&
+        (
+          incoming().patientUid == request.auth.uid ||
+          (isStaff() && incoming().patientUid.matches('^manual_[a-zA-Z0-9_\\-]+$'))
+        ) &&
+        incoming().status in ['scheduled', 'triage_completed'] &&
+        incoming().clinicalNotes == '' &&
+        incoming().prescriptionSummary == '' &&
+        incoming().whatsappSessionStartedAt == '' &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time &&
+        exists(/databases/$(database)/documents/professionals/$(incoming().professionalId));
+      allow update: if isSignedIn() &&
+        isValidId(appointmentId) &&
+        isValidAppointment(incoming()) &&
+        incoming().patientUid == existing().patientUid &&
+        incoming().professionalId == existing().professionalId &&
+        incoming().protocol == existing().protocol &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time && (
+          isAdmin() || (
+            existing().status != 'completed' &&
+            existing().status != 'cancelled' && (
+              // Action 1: Patient completes or updates pre-consultation triage
+              (
+                existing().patientUid == request.auth.uid &&
+                existing().status in ['scheduled', 'triage_completed'] &&
+                incoming().status == 'triage_completed' &&
+                incoming().triageCompleted == true &&
+                incoming().diff(existing()).affectedKeys().hasOnly(['triage', 'triageCompleted', 'status', 'updatedAt'])
+              ) ||
+              // Action 2: Patient cancels their own upcoming appointment
+              (
+                existing().patientUid == request.auth.uid &&
+                incoming().status == 'cancelled' &&
+                incoming().diff(existing()).affectedKeys().hasOnly(['status', 'updatedAt'])
+              ) ||
+              // Action 2b: Patient confirms 1-hour attendance on their confirmed appointment
+              (
+                existing().patientUid == request.auth.uid &&
+                existing().status == 'in_progress' &&
+                incoming().status == 'in_progress' &&
+                incoming().triageCompleted == existing().triageCompleted &&
+                incoming().diff(existing()).affectedKeys().hasOnly(['whatsappSessionStartedAt', 'updatedAt'])
+              ) ||
+              // Action 3: Verified medical professional manages consultation, rescheduling, diagnosis, notes, Zoom link, and reminders
+              (
+                isStaff() &&
+                incoming().diff(existing()).affectedKeys().hasOnly([
+                  'date', 'time', 'modality', 'status', 'diagnosis',
+                  'clinicalNotes', 'prescriptionSummary', 'whatsappSessionStartedAt',
+                  'reminderSentAt', 'zoomMeetingUrl', 'updatedAt'
+                ])
+              )
+            )
+          )
+        );
+      allow delete: if isValidId(appointmentId) && isAdmin();
+    }
+
+    // 7. Professional Token Requests (Exclusive Master Admin Inbox for beisander2@gmail.com)
+    match /tokenRequests/{requestId} {
+      allow get: if isSignedIn() && isValidId(requestId) && (isMasterAdmin() || existing().requesterUid == request.auth.uid);
+      allow list: if isMasterAdmin();
+      allow create: if isSignedIn() &&
+        isValidId(requestId) &&
+        isValidTokenRequest(incoming()) &&
+        incoming().requesterUid == request.auth.uid &&
+        incoming().status == 'pending' &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time;
+      allow update: if isVerifiedUser() &&
+        isValidId(requestId) &&
+        isValidTokenRequest(incoming()) &&
+        incoming().requesterUid == existing().requesterUid &&
+        incoming().requesterEmail == existing().requesterEmail &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time &&
+        isMasterAdmin() &&
+        incoming().diff(existing()).affectedKeys().hasOnly(['status', 'updatedAt']);
+      allow delete: if isValidId(requestId) && isMasterAdmin();
+    }
+  }
+}

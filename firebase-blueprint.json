@@ -1,0 +1,258 @@
+{
+  "entities": {
+    "ClinicSettings": {
+      "title": "ClinicSettings",
+      "description": "Public clinic metadata and telemedicine WhatsApp configuration.",
+      "type": "object",
+      "properties": {
+        "clinicName": { "type": "string", "minLength": 2, "maxLength": 100 },
+        "tagline": { "type": "string", "maxLength": 180 },
+        "address": { "type": "string", "maxLength": 180 },
+        "city": { "type": "string", "maxLength": 80 },
+        "openingHours": { "type": "string", "maxLength": 120 },
+        "receptionWhatsapp": { "type": "string", "minLength": 8, "maxLength": 20, "pattern": "^[0-9+()\\-\\s]+$" },
+        "whatsappDefaultMessage": { "type": "string", "maxLength": 300 },
+        "telemedicineInstructions": { "type": "string", "maxLength": 500 },
+        "zoomMeetingUrl": { "type": "string", "maxLength": 200 },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "clinicName",
+        "tagline",
+        "address",
+        "city",
+        "openingHours",
+        "receptionWhatsapp",
+        "whatsappDefaultMessage",
+        "telemedicineInstructions",
+        "updatedAt"
+      ]
+    },
+    "Professional": {
+      "title": "Professional",
+      "description": "Public directory entry for a healthcare professional at the clinic.",
+      "type": "object",
+      "properties": {
+        "name": { "type": "string", "minLength": 2, "maxLength": 100 },
+        "specialty": { "type": "string", "minLength": 2, "maxLength": 80 },
+        "crm": { "type": "string", "minLength": 3, "maxLength": 30 },
+        "bio": { "type": "string", "maxLength": 400 },
+        "avatarUrl": { "type": "string", "maxLength": 300 },
+        "telemedicineEnabled": { "type": "boolean" },
+        "consultationDurationMin": { "type": "number" },
+        "availableHours": { "type": "array", "description": "Bounded list of up to 16 HH:MM time slots" },
+        "active": { "type": "boolean" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "name",
+        "specialty",
+        "crm",
+        "bio",
+        "avatarUrl",
+        "telemedicineEnabled",
+        "consultationDurationMin",
+        "availableHours",
+        "active",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "AccessKey": {
+      "title": "AccessKey",
+      "description": "Hashed clinic access key authorizing a professional email to join the clinic portal.",
+      "type": "object",
+      "properties": {
+        "label": { "type": "string", "minLength": 2, "maxLength": 80 },
+        "keyHint": { "type": "string", "minLength": 2, "maxLength": 24 },
+        "allowedEmail": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "role": { "type": "string", "enum": ["doctor", "admin"] },
+        "tokenPurpose": { "type": "string", "enum": ["access", "recovery"] },
+        "professionalId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "active": { "type": "boolean" },
+        "singleUse": { "type": "boolean" },
+        "expiresAt": { "type": "string", "format": "date-time" },
+        "usedByUid": { "type": "string", "maxLength": 128 },
+        "createdByUid": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "label",
+        "keyHint",
+        "allowedEmail",
+        "role",
+        "professionalId",
+        "active",
+        "createdByUid",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "StaffMember": {
+      "title": "StaffMember",
+      "description": "Authorized healthcare professional account verified via email and clinic access key.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "email": { "type": "string", "minLength": 3, "maxLength": 120 },
+        "displayName": { "type": "string", "minLength": 2, "maxLength": 100 },
+        "role": { "type": "string", "enum": ["doctor", "admin"] },
+        "professionalId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "accessKeyHash": { "type": "string", "minLength": 16, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "active": { "type": "boolean" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "uid",
+        "email",
+        "displayName",
+        "role",
+        "professionalId",
+        "accessKeyHash",
+        "active",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "BookedSlot": {
+      "title": "BookedSlot",
+      "description": "Non-PII reservation slot preventing double bookings for a professional on a date and time.",
+      "type": "object",
+      "properties": {
+        "professionalId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "date": { "type": "string", "minLength": 10, "maxLength": 10, "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}$" },
+        "time": { "type": "string", "minLength": 5, "maxLength": 5, "pattern": "^[0-9]{2}:[0-9]{2}$" },
+        "patientUid": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "appointmentId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "status": { "type": "string", "enum": ["reserved", "cancelled", "blocked"] },
+        "blockReason": { "type": "string", "maxLength": 120 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "professionalId",
+        "date",
+        "time",
+        "patientUid",
+        "appointmentId",
+        "status",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "Appointment": {
+      "title": "Appointment",
+      "description": "Private clinical appointment including patient identification, pre-consultation triage, diagnosis, reminders, and Zoom telemedicine records.",
+      "type": "object",
+      "properties": {
+        "protocol": { "type": "string", "minLength": 4, "maxLength": 24, "pattern": "^[A-Z0-9\\-]+$" },
+        "patientUid": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "patientName": { "type": "string", "minLength": 2, "maxLength": 100 },
+        "patientEmail": { "type": "string", "minLength": 3, "maxLength": 120 },
+        "patientWhatsapp": { "type": "string", "minLength": 8, "maxLength": 20, "pattern": "^[0-9+()\\-\\s]+$" },
+        "patientBirthDate": { "type": "string", "maxLength": 10 },
+        "professionalId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "professionalName": { "type": "string", "minLength": 2, "maxLength": 100 },
+        "specialty": { "type": "string", "minLength": 2, "maxLength": 80 },
+        "date": { "type": "string", "minLength": 10, "maxLength": 10, "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}$" },
+        "time": { "type": "string", "minLength": 5, "maxLength": 5, "pattern": "^[0-9]{2}:[0-9]{2}$" },
+        "modality": { "type": "string", "enum": ["presencial", "telemedicina"] },
+        "status": { "type": "string", "enum": ["scheduled", "triage_completed", "in_progress", "completed", "cancelled"] },
+        "triageCompleted": { "type": "boolean" },
+        "triage": { "type": "object" },
+        "diagnosis": { "type": "string", "maxLength": 300 },
+        "clinicalNotes": { "type": "string", "maxLength": 2000 },
+        "prescriptionSummary": { "type": "string", "maxLength": 1000 },
+        "whatsappSessionStartedAt": { "type": "string", "maxLength": 40 },
+        "reminderSentAt": { "type": "string", "maxLength": 40 },
+        "zoomMeetingUrl": { "type": "string", "maxLength": 200 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "protocol",
+        "patientUid",
+        "patientName",
+        "patientEmail",
+        "patientWhatsapp",
+        "patientBirthDate",
+        "professionalId",
+        "professionalName",
+        "specialty",
+        "date",
+        "time",
+        "modality",
+        "status",
+        "triageCompleted",
+        "triage",
+        "clinicalNotes",
+        "prescriptionSummary",
+        "whatsappSessionStartedAt",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "TokenRequest": {
+      "title": "TokenRequest",
+      "description": "Professional request for an initial or recovery SHA-256 access token routed to the application administrator.",
+      "type": "object",
+      "properties": {
+        "requesterUid": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "requesterName": { "type": "string", "minLength": 2, "maxLength": 100 },
+        "requesterEmail": { "type": "string", "minLength": 3, "maxLength": 120 },
+        "purpose": { "type": "string", "enum": ["access", "recovery"] },
+        "note": { "type": "string", "maxLength": 300 },
+        "targetAdminEmail": { "type": "string", "minLength": 3, "maxLength": 120 },
+        "status": { "type": "string", "enum": ["pending", "issued", "dismissed"] },
+        "emailDelivered": { "type": "boolean" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "requesterUid",
+        "requesterName",
+        "requesterEmail",
+        "purpose",
+        "note",
+        "targetAdminEmail",
+        "status",
+        "emailDelivered",
+        "createdAt",
+        "updatedAt"
+      ]
+    }
+  },
+  "firestore": {
+    "/clinicSettings/{clinicId}": {
+      "schema": { "$ref": "#/entities/ClinicSettings" },
+      "description": "Clinic profile and public WhatsApp reception settings."
+    },
+    "/professionals/{professionalId}": {
+      "schema": { "$ref": "#/entities/Professional" },
+      "description": "Public directory of active clinic healthcare professionals."
+    },
+    "/accessKeys/{keyHash}": {
+      "schema": { "$ref": "#/entities/AccessKey" },
+      "description": "Hashed access keys enabling professionals to verify email + key access."
+    },
+    "/staffMembers/{uid}": {
+      "schema": { "$ref": "#/entities/StaffMember" },
+      "description": "Active clinic staff members with RBAC roles."
+    },
+    "/bookedSlots/{slotId}": {
+      "schema": { "$ref": "#/entities/BookedSlot" },
+      "description": "Reserved date/time slots preventing double-booking."
+    },
+    "/appointments/{appointmentId}": {
+      "schema": { "$ref": "#/entities/Appointment" },
+      "description": "Private patient appointments, pre-consultation triage, and clinical telemedicine records."
+    },
+    "/tokenRequests/{requestId}": {
+      "schema": { "$ref": "#/entities/TokenRequest" },
+      "description": "Professional token requests routed in real time to the administrator."
+    }
+  }
+}
