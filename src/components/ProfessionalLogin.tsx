@@ -25,9 +25,10 @@ import {
   verifyProfessionalEmailAndKey,
   type SubmitTokenRequestResult,
 } from '../services/clinicService';
-import type { ClinicSettings, StaffMember, TokenPurpose } from '../types/clinic';
+import type { BarbershopProfile, ClinicSettings, StaffMember, TokenPurpose } from '../types/clinic';
 import { formatHashFingerprint, sha256Hex } from '../utils/crypto';
 import { tr, type AppLanguage } from '../utils/i18n';
+import { shouldPrioritizeEmailPasswordAuth } from '../utils/platform';
 import { BarbershopLogo } from './MedicareLogo';
 
 type StaffGateMode = 'login' | 'token-reset' | 'request-token';
@@ -35,6 +36,7 @@ type StaffGateMode = 'login' | 'token-reset' | 'request-token';
 interface ProfessionalLoginProps {
   user: User | null;
   clinicSettings: ClinicSettings;
+  registeredShops?: BarbershopProfile[];
   clinicInitialized: boolean;
   lang: AppLanguage;
   onChangeLang: (lang: AppLanguage) => void;
@@ -46,6 +48,7 @@ interface ProfessionalLoginProps {
 export function ProfessionalLogin({
   user,
   clinicSettings,
+  registeredShops = [],
   clinicInitialized,
   lang,
   onChangeLang,
@@ -53,10 +56,12 @@ export function ProfessionalLogin({
   onAuthenticatedStaff,
   onBackToPatient,
 }: ProfessionalLoginProps) {
+  const preferNativeEmailAuth = shouldPrioritizeEmailPasswordAuth();
   const [mode, setMode] = useState<StaffGateMode>('login');
   const [email, setEmail] = useState(user?.email || '');
   const [password, setPassword] = useState('');
-  const [useEmailPasswordAuth, setUseEmailPasswordAuth] = useState(false);
+  const [useEmailPasswordAuth, setUseEmailPasswordAuth] = useState(preferNativeEmailAuth);
+  const [selectedShopId, setSelectedShopId] = useState<string>(registeredShops[0]?.shopId || 'default');
   const [accessKey, setAccessKey] = useState('');
   const [showKey, setShowKey] = useState(false);
   const [loading, setLoading] = useState(false);
@@ -174,13 +179,16 @@ export function ProfessionalLogin({
         currentUser = await onSignIn();
       }
 
+      const selectedShop = registeredShops.find((s) => s.shopId === selectedShopId);
       const result = await submitTokenRequest({
         user: currentUser,
         requesterName: reqName,
         requesterEmail: email,
         purpose: reqPurpose,
         note: reqNote,
-        clinicName: clinicSettings.clinicName,
+        clinicName: selectedShop?.shopName || clinicSettings.clinicName,
+        shopId: selectedShop?.shopId || 'default',
+        shopName: selectedShop?.shopName || clinicSettings.clinicName,
       });
 
       setReqResult(result);
@@ -316,8 +324,8 @@ export function ProfessionalLogin({
   };
 
   return (
-    <div className="min-h-screen bg-[#F6F8FC] flex flex-col">
-      <header className="bg-[#132B54] text-white">
+    <div className="min-h-screen bg-[#F6F8FC] flex flex-col safe-bottom">
+      <header className="bg-[#132B54] text-white safe-top">
         <div className="h-[3px] w-full barber-pole-stripe" aria-hidden="true" />
         <div className="max-w-6xl mx-auto px-4 sm:px-6 h-14 sm:h-16 flex items-center justify-between gap-4">
           <BarbershopLogo inverted />
@@ -623,6 +631,29 @@ export function ProfessionalLogin({
                       </button>
                     </div>
 
+                    {registeredShops.length > 0 && (
+                      <div>
+                        <label
+                          htmlFor="req-shop-select"
+                          className="block text-xs font-medium text-slate-700 mb-1.5"
+                        >
+                          {tr(lang, 'Barbería asignada', 'Barbearia vinculada')}
+                        </label>
+                        <select
+                          id="req-shop-select"
+                          value={selectedShopId}
+                          onChange={(e) => setSelectedShopId(e.target.value)}
+                          className="w-full min-h-[44px] px-3.5 text-sm bg-white border border-slate-300 rounded-xl focus:outline-none focus:ring-2 focus:ring-[#C82333]/25 focus:border-[#C82333]"
+                        >
+                          {registeredShops.map((shop) => (
+                            <option key={shop.shopId} value={shop.shopId}>
+                              {shop.shopName}
+                            </option>
+                          ))}
+                        </select>
+                      </div>
+                    )}
+
                     <div>
                       <label
                         htmlFor="req-prof-name"
@@ -797,20 +828,24 @@ export function ProfessionalLogin({
                   {/* Auth method toggle: Google (Web) or Email + Password (Android APK / WebView) */}
                   <div className="flex items-center justify-between gap-2 text-xs">
                     <span className="text-slate-500">
-                      {tr(lang, 'Método de identidad:', 'Método de identidade:')}
+                      {preferNativeEmailAuth
+                        ? tr(lang, 'App Android (Correo+Clave):', 'App Android (E-mail+Senha):')
+                        : tr(lang, 'Método de identidad:', 'Método de identidade:')}
                     </span>
                     <div className="inline-flex p-0.5 rounded-lg bg-slate-100">
-                      <button
-                        type="button"
-                        onClick={() => setUseEmailPasswordAuth(false)}
-                        className={`px-2.5 py-1 rounded-md text-[11px] font-semibold cursor-pointer ${
-                          !useEmailPasswordAuth
-                            ? 'bg-white text-[#132B54] shadow-xs'
-                            : 'text-slate-500 hover:text-[#132B54]'
-                        }`}
-                      >
-                        Google
-                      </button>
+                      {!preferNativeEmailAuth && (
+                        <button
+                          type="button"
+                          onClick={() => setUseEmailPasswordAuth(false)}
+                          className={`px-2.5 py-1 rounded-md text-[11px] font-semibold cursor-pointer ${
+                            !useEmailPasswordAuth
+                              ? 'bg-white text-[#132B54] shadow-xs'
+                              : 'text-slate-500 hover:text-[#132B54]'
+                          }`}
+                        >
+                          Google
+                        </button>
+                      )}
                       <button
                         type="button"
                         onClick={() => setUseEmailPasswordAuth(true)}

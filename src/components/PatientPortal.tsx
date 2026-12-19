@@ -10,6 +10,7 @@ import {
   Clock,
   Copy,
   CreditCard,
+  Download,
   Globe,
   Home,
   KeyRound,
@@ -21,7 +22,6 @@ import {
   ShieldCheck,
   Store,
   User as UserIcon,
-  X,
 } from 'lucide-react';
 import { DEFAULT_CLINIC_SETTINGS, HERO_BARBERSHOP_IMAGE } from '../data/defaults';
 import {
@@ -55,7 +55,6 @@ import {
   formatCurrency,
   formatDatePtBr,
   formatSlotRangeLabel,
-  getMinutesUntilAppointment,
   getOccupiedSlotsForTime,
   getRequiredSlotsCount,
   getUpcomingDates,
@@ -70,12 +69,23 @@ import {
   tr,
   type AppLanguage,
 } from '../utils/i18n';
+import {
+  requestReminderNotificationPermission,
+  syncClient1hReminders,
+} from '../utils/reminders';
+import { usePwaInstall } from '../hooks/usePwaInstall';
 import { AvatarImage } from './AvatarImage';
 import { ClinicalDocumentModal } from './ClinicalDocumentModal';
 import { BarbershopLogo } from './MedicareLogo';
 import { PatientAuthModal } from './PatientAuthModal';
-
-type ClientTab = 'inicio' | 'servicios' | 'agendar' | 'painel';
+import { ClientReminderBanner } from './patient/ClientReminderBanner';
+import { MobileBottomNav, type ClientTab } from './patient/MobileBottomNav';
+import { ServicesCatalogTab } from './patient/ServicesCatalogTab';
+import {
+  PaymentProofModal,
+  PendingAdherenceModal,
+  ShopSwitcherModal,
+} from './patient/ShopModals';
 
 interface PatientPortalProps {
   user: User | null;
@@ -91,6 +101,8 @@ interface PatientPortalProps {
   lang: AppLanguage;
   region: RegionCode;
   currency: CurrencyCode;
+  pendingConfirmAppointmentId?: string | null;
+  onClearPendingConfirm?: () => void;
   onChangeLang: (lang: AppLanguage) => void;
   onConfirmShopAdherence: (shopSlug: string) => void;
   onJoinShopByName: (shopName: string) => void;
@@ -114,6 +126,8 @@ export function PatientPortal({
   lang,
   region,
   currency,
+  pendingConfirmAppointmentId,
+  onClearPendingConfirm,
   onChangeLang,
   onConfirmShopAdherence,
   onJoinShopByName,
@@ -123,12 +137,21 @@ export function PatientPortal({
   onNotify,
 }: PatientPortalProps) {
   const [activeTab, setActiveTab] = useState<ClientTab>('inicio');
+  const { canInstall: canInstallWebApp, promptInstall } = usePwaInstall();
   const [authModalMode, setAuthModalMode] = useState<'login' | 'register' | 'reset' | null>(null);
   const [serviceCategory, setServiceCategory] = useState<'all' | BarberService['category']>('all');
   const [pendingAdherenceShop, setPendingAdherenceShop] = useState<BarbershopProfile | null>(null);
   const [showShopSwitcherModal, setShowShopSwitcherModal] = useState(false);
   const [customShopInput, setCustomShopInput] = useState('');
   const [confirmingAttendanceId, setConfirmingAttendanceId] = useState<string | null>(null);
+  const [notificationsEnabled, setNotificationsEnabled] = useState<boolean>(() => {
+    try {
+      return typeof Notification !== 'undefined' && Notification.permission === 'granted';
+    } catch {
+      return false;
+    }
+  });
+  const [reminderTick, setReminderTick] = useState(0);
   const [barberReservedMap, setBarberReservedMap] = useState<Record<string, string[]>>({});
 
   const paymentMethods = useMemo(
@@ -370,17 +393,89 @@ export function PatientPortal({
     [myAppointments],
   );
 
+  const handleEnableNotifications = async () => {
+    const status = await requestReminderNotificationPermission();
+    if (status === 'granted') {
+      setNotificationsEnabled(true);
+      await syncClient1hReminders({
+        appointments: myAppointments,
+        shopName: activeShop.shopName,
+        lang,
+        currency,
+      });
+      onNotify(
+        tr(
+          lang,
+          'Alertas automáticas 1 hora antes activadas.',
+          'Alertas automáticos 1 hora antes ativados.',
+        ),
+      );
+    } else {
+      onNotify(
+        tr(
+          lang,
+          'Activa las notificaciones del navegador o del dispositivo para recibir el aviso 1h antes.',
+          'Ative as notificações do navegador ou do aparelho para receber o aviso 1h antes.',
+        ),
+        'error',
+      );
+    }
+  };
+
+  // Periodic 60-second ticker so 1-hour reminders fire automatically in real time
+  useEffect(() => {
+    const timer = window.setInterval(() => {
+      setReminderTick((prev) => prev + 1);
+    }, 60_000);
+    return () => window.clearInterval(timer);
+  }, []);
+
+  // Automatically schedule/sync 1-hour local notifications (Android Capacitor & Web Notification)
+  useEffect(() => {
+    if (!user || myAppointments.length === 0) return;
+    void syncClient1hReminders({
+      appointments: myAppointments,
+      shopName: activeShop.shopName,
+      lang,
+      currency,
+    });
+  }, [user, myAppointments, activeShop.shopName, lang, currency, reminderTick]);
+
+  // Handle deep-link `/?confirm=<appointmentId>` or native notification tap
+  useEffect(() => {
+    if (!pendingConfirmAppointmentId) return;
+    if (authReady && !user) {
+      setAuthModalMode('login');
+      return;
+    }
+    const target = myAppointments.find((a) => a.id === pendingConfirmAppointmentId);
+    if (target) {
+      setActiveTab('painel');
+      if (target.status === 'in_progress' && !isAttendanceConfirmed(target)) {
+        onNotify(
+          tr(
+            lang,
+            `Cita ${target.protocol} lista para confirmar tu asistencia ahora.`,
+            `Horário ${target.protocol} pronto para confirmar sua presença agora.`,
+          ),
+        );
+      }
+      onClearPendingConfirm?.();
+    }
+  }, [pendingConfirmAppointmentId, authReady, user, myAppointments, lang, onNotify, onClearPendingConfirm]);
+
   // Appointments requiring 1-hour client attendance confirmation
-  const remindersNeedingConfirm = useMemo(
-    () =>
-      upcomingAppointments.filter(
-        (a) =>
-          a.status === 'in_progress' &&
-          !isAttendanceConfirmed(a) &&
-          (isAppointmentWithinReminderWindow(a.date, a.time) || Boolean(a.reminderSentAt)),
-      ),
-    [upcomingAppointments],
-  );
+  const remindersNeedingConfirm = useMemo(() => {
+    void reminderTick;
+    return upcomingAppointments.filter(
+      (a) =>
+        a.status === 'in_progress' &&
+        !isAttendanceConfirmed(a) &&
+        (a.id === pendingConfirmAppointmentId ||
+          isAppointmentWithinReminderWindow(a.date, a.time) ||
+          Boolean(a.reminderSentAt)),
+    );
+  }, [upcomingAppointments, pendingConfirmAppointmentId, reminderTick]);
 
   const showBarberGateLink = !user || canOpenDoctorArea;
 
@@ -455,6 +550,7 @@ export function PatientPortal({
         professional: selectedProf,
         service: selectedService,
         currency,
+        shopId: selectedProf.shopId || activeShop.shopId,
         shopName: activeShop.shopName,
         date: selectedDate,
         time: selectedTime,
@@ -552,9 +648,12 @@ export function PatientPortal({
   const userInitials = userFirstName.slice(0, 2).toUpperCase();
 
   return (
-    <div className="min-h-screen bg-[#F6F8FC] text-[#0F1D3A] flex flex-col pb-20 md:pb-0">
+    <div className="min-h-[100dvh] bg-[#F6F8FC] text-[#0F1D3A] flex flex-col pb-safe-nav md:pb-0">
+      <a href="#client-main" className="skip-link">
+        {tr(lang, 'Saltar al contenido principal', 'Pular para o conteúdo principal')}
+      </a>
       {/* Top Bar with Official Barber-Pole Hairline Stripe */}
-      <header className="sticky top-0 z-30 bg-white/95 backdrop-blur-md border-b border-slate-200/90">
+      <header className="sticky top-0 z-30 bg-white/95 backdrop-blur-md border-b border-slate-200/90 safe-top">
         <div className="h-[3px] w-full barber-pole-stripe" aria-hidden="true" />
         <div className="max-w-7xl mx-auto px-4 sm:px-6 h-15 md:h-[68px] flex items-center justify-between gap-4 sm:gap-8">
           <button
@@ -648,6 +747,18 @@ export function PatientPortal({
               </button>
             </div>
 
+            {canInstallWebApp && (
+              <button
+                type="button"
+                onClick={() => void promptInstall()}
+                className="hidden sm:inline-flex items-center gap-1.5 min-h-[40px] px-3 text-xs font-semibold text-[#132B54] bg-[#EEF3FA] hover:bg-blue-100 rounded-xl transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+                title={tr(lang, 'Instalar versión Web App (PWA)', 'Instalar versão Web App (PWA)')}
+              >
+                <Download className="w-3.5 h-3.5 text-[#C82333]" />
+                <span>{tr(lang, 'Instalar App', 'Instalar App')}</span>
+              </button>
+            )}
+
             {canOpenDoctorArea && (
               <button
                 type="button"
@@ -718,65 +829,18 @@ export function PatientPortal({
         </div>
       </div>
 
-      <main className="flex-1 max-w-7xl w-full mx-auto px-4 sm:px-6 py-5 sm:py-7 space-y-6">
+      <main id="client-main" className="flex-1 max-w-7xl w-full mx-auto px-4 sm:px-6 py-5 sm:py-7 space-y-6">
         {/* 1-Hour Advance Attendance Confirmation Alert Banner */}
-        {remindersNeedingConfirm.length > 0 && (
-          <div
-            role="alert"
-            className="rounded-2xl bg-red-50 border-2 border-[#C82333] p-4 sm:p-5 flex flex-col sm:flex-row sm:items-center justify-between gap-4 shadow-xs"
-          >
-            {(() => {
-              const nextAppt = remindersNeedingConfirm[0];
-              const pr = extractServicePricing(nextAppt, currency, activeShop.shopName);
-              const mins = getMinutesUntilAppointment(nextAppt.date, nextAppt.time);
-              return (
-                <>
-                  <div className="flex items-start gap-3">
-                    <span className="w-10 h-10 rounded-xl bg-[#C82333] text-white flex items-center justify-center shrink-0">
-                      <Bell className="w-5 h-5" />
-                    </span>
-                    <div className="space-y-0.5 text-xs">
-                      <p className="font-bold text-sm text-[#991B1B]">
-                        {tr(
-                          lang,
-                          'Recordatorio 1 hora antes · Confirma tu asistencia',
-                          'Lembrete 1 hora antes · Confirme sua presença',
-                        )}
-                      </p>
-                      <p className="text-[#0F1D3A] font-medium">
-                        {pr.serviceName} · {formatDatePtBr(nextAppt.date)}{' '}
-                        <strong className="font-mono">
-                          {formatSlotRangeLabel(nextAppt.time, pr.slotsRequired)}
-                        </strong>
-                        {mins > 0 && mins <= 75
-                          ? tr(lang, ` (en ~${mins} min)`, ` (em ~${mins} min)`)
-                          : ''}
-                      </p>
-                      <p className="text-red-800/90">
-                        {tr(
-                          lang,
-                          'Recuerda: la no comparecencia al horario marcado pierde el valor del 15% pagado.',
-                          'Lembre-se: o não comparecimento ao horário marcado perde o valor de 15% pago.',
-                        )}
-                      </p>
-                    </div>
-                  </div>
-                  <button
-                    type="button"
-                    disabled={confirmingAttendanceId === nextAppt.id}
-                    onClick={() => void handleConfirmAttendance(nextAppt)}
-                    className="min-h-[44px] px-5 rounded-xl bg-[#15803D] hover:bg-[#166534] disabled:opacity-50 text-white text-xs font-bold inline-flex items-center justify-center gap-2 whitespace-nowrap shrink-0 cursor-pointer"
-                  >
-                    <CheckCircle2 className="w-4 h-4" />
-                    {confirmingAttendanceId === nextAppt.id
-                      ? tr(lang, 'Confirmando...', 'Confirmando...')
-                      : tr(lang, 'Confirmar asistencia ahora', 'Confirmar presença agora')}
-                  </button>
-                </>
-              );
-            })()}
-          </div>
-        )}
+        <ClientReminderBanner
+          appointments={remindersNeedingConfirm}
+          shopName={activeShop.shopName}
+          currency={currency}
+          lang={lang}
+          confirmingAttendanceId={confirmingAttendanceId}
+          notificationsEnabled={notificationsEnabled}
+          onEnableNotifications={() => void handleEnableNotifications()}
+          onConfirmAttendance={(appt) => void handleConfirmAttendance(appt)}
+        />
 
         {/* ==================== TAB 1: INICIO ==================== */}
         {activeTab === 'inicio' && (
@@ -845,6 +909,10 @@ export function PatientPortal({
                             'Interior de Barbershopstyle con sillas de cuero y espejos de bronce',
                             'Interior da Barbershopstyle com cadeiras de couro e espelhos de bronze',
                           )}
+                          width={640}
+                          height={480}
+                          fetchPriority="high"
+                          decoding="async"
                           referrerPolicy="no-referrer"
                           className="w-full h-full object-cover"
                         />
@@ -1192,115 +1260,15 @@ export function PatientPortal({
 
         {/* ==================== TAB 2: SERVICIOS ==================== */}
         {activeTab === 'servicios' && (
-          <div key="tab-servicios" className="space-y-6 tab-panel-enter">
-            <div className="flex flex-col sm:flex-row sm:items-end justify-between gap-4">
-              <div>
-                <h1 className="text-2xl font-bold text-[#132B54]">
-                  {tr(lang, 'Carta de Servicios', 'Tabela de Serviços')}
-                </h1>
-                <p className="text-sm text-slate-600 mt-1">
-                  {tr(
-                    lang,
-                    'Selecciona un servicio para ver su desglose del 15% de confirmación y reservar tu horario.',
-                    'Selecione um serviço para ver o cálculo de 15% de confirmação e agendar seu horário.',
-                  )}
-                </p>
-              </div>
-              <div
-                role="tablist"
-                aria-label={tr(lang, 'Categorías de servicios', 'Categorias de serviços')}
-                className="flex items-center gap-1.5 p-1.5 bg-[#EEF3FA] border border-slate-200/80 rounded-2xl overflow-x-auto no-scrollbar max-w-full"
-              >
-                {serviceCategories.map((cat) => {
-                  const catCount =
-                    cat.id === 'all'
-                      ? services.length
-                      : services.filter((s) => s.category === cat.id).length;
-                  const active = serviceCategory === cat.id;
-                  return (
-                    <button
-                      key={cat.id}
-                      role="tab"
-                      aria-selected={active}
-                      type="button"
-                      onClick={() => setServiceCategory(cat.id)}
-                      className={`min-h-[40px] px-4 rounded-xl text-xs font-semibold transition-all duration-150 whitespace-nowrap shrink-0 inline-flex items-center gap-1.5 cursor-pointer ${
-                        active
-                          ? 'bg-[#132B54] text-white shadow-xs'
-                          : 'text-slate-600 hover:text-[#132B54] hover:bg-white/80'
-                      }`}
-                    >
-                      <span>{cat.label}</span>
-                      <span
-                        className={`font-mono text-[11px] tabular-nums ${
-                          active ? 'text-[#FF858F]' : 'text-slate-400'
-                        }`}
-                      >
-                        {catCount}
-                      </span>
-                    </button>
-                  );
-                })}
-              </div>
-            </div>
-
-            <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-5">
-              {filteredServices.map((svc) => {
-                const br = calculateDepositBreakdown(svc.price);
-                return (
-                  <div
-                    key={svc.id}
-                    className="bg-white border border-slate-200/90 rounded-2xl p-6 flex flex-col justify-between gap-5"
-                  >
-                    <div className="space-y-2">
-                      <div className="flex items-start justify-between gap-3">
-                        <h2 className="text-base font-bold text-[#0F1D3A]">{svc.name}</h2>
-                        <span className="text-lg font-bold font-mono tabular-nums text-[#0F1D3A] shrink-0">
-                          {formatCurrency(br.totalPrice, currency)}
-                        </span>
-                      </div>
-                      <p className="text-xs text-slate-500 font-mono">
-                        {tr(lang, 'Duración estimada:', 'Duração estimada:')} {svc.durationMin} min
-                      </p>
-                      <p className="text-sm text-slate-600 leading-relaxed pt-1">
-                        {svc.description}
-                      </p>
-                    </div>
-
-                    <div className="space-y-3 pt-4 border-t border-slate-100">
-                      <div className="grid grid-cols-2 gap-2 text-xs">
-                        <div className="p-2.5 rounded-xl bg-red-50/70 border border-red-200/70">
-                          <span className="block text-[11px] text-[#991B1B]">
-                            {tr(lang, 'Reserva (15%)', 'Reserva (15%)')}
-                          </span>
-                          <span className="font-mono font-bold tabular-nums text-[#C82333] text-sm">
-                            {formatCurrency(br.deposit15, currency)}
-                          </span>
-                        </div>
-                        <div className="p-2.5 rounded-xl bg-slate-50 border border-slate-200/80">
-                          <span className="block text-[11px] text-slate-500">
-                            {tr(lang, 'En local (85%)', 'No local (85%)')}
-                          </span>
-                          <span className="font-mono font-bold tabular-nums text-[#0F1D3A] text-sm">
-                            {formatCurrency(br.balance85, currency)}
-                          </span>
-                        </div>
-                      </div>
-
-                      <button
-                        type="button"
-                        onClick={() => handleContinueBooking(svc.id)}
-                        className="w-full min-h-[44px] px-4 rounded-xl bg-[#132B54] hover:bg-[#1B3B73] text-white text-xs font-semibold inline-flex items-center justify-center gap-2 cursor-pointer"
-                      >
-                        {tr(lang, 'Reservar este servicio', 'Agendar este serviço')}
-                        <ArrowRight className="w-3.5 h-3.5" />
-                      </button>
-                    </div>
-                  </div>
-                );
-              })}
-            </div>
-          </div>
+          <ServicesCatalogTab
+            services={services}
+            serviceCategory={serviceCategory}
+            serviceCategories={serviceCategories}
+            currency={currency}
+            lang={lang}
+            onSelectCategory={setServiceCategory}
+            onBookService={(svcId) => handleContinueBooking(svcId)}
+          />
         )}
 
         {/* ==================== TAB 3: RESERVAR (15% DEPOSIT FLOW) ==================== */}
@@ -2168,149 +2136,24 @@ export function PatientPortal({
       </footer>
 
       {/* Mobile Bottom Nav */}
-      <nav
-        aria-label={tr(lang, 'Navegación inferior cliente', 'Navegação inferior cliente')}
-        className="md:hidden fixed bottom-0 left-0 right-0 z-40 bg-white/98 backdrop-blur-md border-t border-slate-200 shadow-[0_-4px_16px_rgba(19,43,84,0.06)]"
-      >
-        <div className="grid grid-cols-4 h-16 px-1.5">
-          {(
-            [
-              { id: 'inicio' as const, label: tr(lang, 'Inicio', 'Início'), icon: Home },
-              { id: 'servicios' as const, label: tr(lang, 'Servicios', 'Serviços'), icon: Scissors },
-              { id: 'agendar' as const, label: tr(lang, 'Reservar', 'Agendar'), icon: Calendar },
-              {
-                id: 'painel' as const,
-                label: tr(lang, 'Mis Citas', 'Horários'),
-                icon: CalendarCheck,
-              },
-            ]
-          ).map((item) => {
-            const Icon = item.icon;
-            const active = activeTab === item.id;
-            return (
-              <button
-                key={item.id}
-                type="button"
-                onClick={() => setActiveTab(item.id)}
-                className={`relative min-h-[48px] my-1.5 rounded-xl flex flex-col items-center justify-center gap-1 transition-all duration-150 cursor-pointer ${
-                  active
-                    ? 'bg-[#EEF3FA] text-[#132B54]'
-                    : 'text-slate-500 hover:text-[#132B54]'
-                }`}
-              >
-                {active && (
-                  <span
-                    className="absolute top-0 left-1/2 -translate-x-1/2 w-7 h-[3px] rounded-full bg-[#C82333]"
-                    aria-hidden="true"
-                  />
-                )}
-                <Icon className={`w-5 h-5 ${active ? 'text-[#C82333]' : ''}`} />
-                <span className="text-[10px] font-semibold leading-none">{item.label}</span>
-              </button>
-            );
-          })}
-        </div>
-      </nav>
+      <MobileBottomNav activeTab={activeTab} lang={lang} onSelectTab={setActiveTab} />
 
       {/* Register 15% Payment Proof Modal */}
       {proofModalAppt && (
-        <div
-          role="dialog"
-          aria-modal="true"
-          aria-label={tr(
-            lang,
-            'Registrar comprobante de pago del 15%',
-            'Informar comprovante de pagamento de 15%',
-          )}
-          className="fixed inset-0 z-50 bg-[#0B1730]/60 backdrop-blur-xs flex items-end sm:items-center justify-center sm:p-4"
-        >
-          <div className="w-full sm:max-w-md bg-white rounded-t-3xl sm:rounded-2xl border border-slate-200 overflow-hidden">
-            <div className="px-5 py-4 border-b border-slate-100 flex items-center justify-between">
-              <div>
-                <h3 className="text-base font-bold text-[#0F1D3A]">
-                  {tr(lang, 'Registrar Comprobante (15%)', 'Informar Comprovante (15%)')}
-                </h3>
-                <p className="text-xs text-slate-500 font-mono">{proofModalAppt.protocol}</p>
-              </div>
-              <button
-                type="button"
-                onClick={() => setProofModalAppt(null)}
-                aria-label={tr(lang, 'Cerrar', 'Fechar')}
-                className="min-h-[40px] min-w-[40px] flex items-center justify-center rounded-xl text-slate-500 hover:bg-slate-100 cursor-pointer"
-              >
-                <X className="w-4 h-4" />
-              </button>
-            </div>
-            <form onSubmit={handleSubmitProof} className="p-5 space-y-4">
-              {(() => {
-                const pr = extractServicePricing(proofModalAppt, currency);
-                const cur = pr.currency;
-                return (
-                  <div className="p-3.5 rounded-xl bg-red-50 border border-red-200 text-xs space-y-1">
-                    <p className="font-bold text-[#0F1D3A]">{pr.serviceName}</p>
-                    <p className="text-[#991B1B]">
-                      {tr(lang, 'Cuota de confirmación (15%):', 'Taxa de confirmação (15%):')}{' '}
-                      <strong className="font-mono">{formatCurrency(pr.deposit15, cur)}</strong> ·{' '}
-                      {tr(lang, 'Restante en local (85%):', 'Restante no local (85%):')}{' '}
-                      <strong className="font-mono">{formatCurrency(pr.balance85, cur)}</strong>
-                    </p>
-                  </div>
-                );
-              })()}
-
-              <div>
-                <label className="block text-xs font-semibold text-slate-700 mb-1">
-                  {tr(lang, 'Método utilizado', 'Forma utilizada')}
-                </label>
-                <select
-                  value={proofMethodDraft}
-                  onChange={(e) => setProofMethodDraft(e.target.value)}
-                  className="w-full min-h-[44px] px-3 text-sm border border-slate-300 rounded-xl bg-white"
-                >
-                  {paymentMethods.map((m) => (
-                    <option key={m} value={m}>
-                      {m}
-                    </option>
-                  ))}
-                </select>
-              </div>
-
-              <div>
-                <label className="block text-xs font-semibold text-slate-700 mb-1">
-                  {tr(
-                    lang,
-                    'Número de referencia / comprobante *',
-                    'Código de referência / comprovante *',
-                  )}
-                </label>
-                <input
-                  type="text"
-                  required
-                  maxLength={LIMITS.medications}
-                  value={proofRefDraft}
-                  onChange={(e) => setProofRefDraft(e.target.value)}
-                  placeholder={region === 'BR' ? 'Ex.: PIX #998241' : 'Ej.: Transferencia #998241'}
-                  className="w-full min-h-[44px] px-3 text-sm font-mono border border-slate-300 rounded-xl"
-                />
-              </div>
-
-              <button
-                type="submit"
-                disabled={savingProof}
-                className="w-full min-h-[46px] rounded-xl bg-[#132B54] hover:bg-[#1B3B73] disabled:opacity-50 text-white text-sm font-semibold inline-flex items-center justify-center gap-2 cursor-pointer"
-              >
-                <ShieldCheck className="w-4 h-4 text-[#FF6B78]" />
-                {savingProof
-                  ? tr(lang, 'Guardando...', 'Salvando...')
-                  : tr(
-                      lang,
-                      'Enviar comprobante para validación',
-                      'Enviar comprovante para validação',
-                    )}
-              </button>
-            </form>
-          </div>
-        </div>
+        <PaymentProofModal
+          appointment={proofModalAppt}
+          currency={currency}
+          region={region}
+          lang={lang}
+          paymentMethods={paymentMethods}
+          proofMethodDraft={proofMethodDraft}
+          proofRefDraft={proofRefDraft}
+          savingProof={savingProof}
+          onChangeMethod={setProofMethodDraft}
+          onChangeRef={setProofRefDraft}
+          onSubmit={handleSubmitProof}
+          onClose={() => setProofModalAppt(null)}
+        />
       )}
 
       {authModalMode && (
@@ -2332,191 +2175,46 @@ export function PatientPortal({
 
       {/* Multi-Barbershop Selector Modal */}
       {showShopSwitcherModal && (
-        <div
-          role="dialog"
-          aria-modal="true"
-          aria-label={tr(lang, 'Seleccionar barbería', 'Selecionar barbearia')}
-          className="fixed inset-0 z-50 bg-[#0B1730]/60 backdrop-blur-xs flex items-end sm:items-center justify-center sm:p-4"
-          onClick={() => setShowShopSwitcherModal(false)}
-        >
-          <div
-            className="w-full sm:max-w-md bg-white rounded-t-3xl sm:rounded-2xl border border-slate-200 overflow-hidden"
-            onClick={(e) => e.stopPropagation()}
-          >
-            <div className="px-5 py-4 border-b border-slate-100 flex items-center justify-between">
-              <div className="flex items-center gap-2">
-                <Store className="w-4 h-4 text-[#C82333]" />
-                <h3 className="text-base font-bold text-[#132B54]">
-                  {tr(lang, 'Elige tu Barbería', 'Escolha sua Barbearia')}
-                </h3>
-              </div>
-              <button
-                type="button"
-                onClick={() => setShowShopSwitcherModal(false)}
-                className="p-2 rounded-xl text-slate-500 hover:bg-slate-100 cursor-pointer"
-              >
-                <X className="w-4 h-4" />
-              </button>
-            </div>
-
-            <div className="p-5 space-y-4">
-              <p className="text-xs text-slate-600 leading-relaxed">
-                {tr(
-                  lang,
-                  'Cada barbería mantiene su propia agenda, barberos y clave PIX. Al visitar otra barbería registrada deberás confirmar tu adhesión como cliente.',
-                  'Cada barbearia mantém sua própria agenda, barbeiros e chave PIX. Ao visitar outra barbearia cadastrada você deverá confirmar sua adesão como cliente.',
-                )}
-              </p>
-
-              <div className="space-y-2 max-h-60 overflow-y-auto">
-                {registeredShops.map((shop) => {
-                  const isCurrent = shop.slug === activeShop.slug;
-                  const isMember = clientMemberShopSlugs.includes(shop.slug);
-                  return (
-                    <button
-                      key={shop.slug}
-                      type="button"
-                      onClick={() => handleRequestSelectShop(shop)}
-                      className={`w-full p-3.5 rounded-xl border text-left flex items-center justify-between gap-3 transition-colors cursor-pointer ${
-                        isCurrent
-                          ? 'bg-[#EEF3FA] border-[#132B54]'
-                          : 'bg-white border-slate-200 hover:border-[#C82333]'
-                      }`}
-                    >
-                      <div className="min-w-0">
-                        <p className="text-sm font-bold text-[#0F1D3A] truncate">
-                          {shop.shopName}
-                        </p>
-                        <p className="text-[11px] text-slate-500">
-                          {shop.barbers.length}{' '}
-                          {shop.barbers.length === 1
-                            ? tr(lang, 'barbero', 'barbeiro')
-                            : tr(lang, 'barberos', 'barbeiros')}
-                          {shop.pixKey ? ` · PIX: ${shop.pixKey}` : ''}
-                        </p>
-                      </div>
-                      <span
-                        className={`text-[11px] font-bold shrink-0 ${
-                          isCurrent
-                            ? 'text-[#132B54]'
-                            : isMember
-                              ? 'text-emerald-700'
-                              : 'text-[#C82333]'
-                        }`}
-                      >
-                        {isCurrent
-                          ? tr(lang, 'Actual', 'Atual')
-                          : isMember
-                            ? tr(lang, 'Adherido', 'Aderido')
-                            : tr(lang, 'Adherirme →', 'Aderir →')}
-                      </span>
-                    </button>
-                  );
-                })}
-              </div>
-
-              <form
-                onSubmit={(e) => {
-                  e.preventDefault();
-                  if (!customShopInput.trim()) return;
-                  const matched = registeredShops.find(
-                    (s) =>
-                      s.shopName.toLowerCase() === customShopInput.trim().toLowerCase(),
-                  );
-                  if (matched) {
-                    handleRequestSelectShop(matched);
-                  } else {
-                    onNotify(
-                      tr(
-                        lang,
-                        `No encontramos "${customShopInput.trim()}". Selecciona una barbería de la lista.`,
-                        `Não encontramos "${customShopInput.trim()}". Selecione uma barbearia da lista.`,
-                      ),
-                      'error',
-                    );
-                  }
-                  setCustomShopInput('');
-                }}
-                className="pt-3 border-t border-slate-100 flex gap-2"
-              >
-                <input
-                  type="text"
-                  value={customShopInput}
-                  onChange={(e) => setCustomShopInput(e.target.value)}
-                  placeholder={tr(lang, 'Buscar nombre de barbería...', 'Buscar nome da barbearia...')}
-                  className="flex-1 min-h-[42px] px-3 text-xs border border-slate-300 rounded-xl"
-                />
-                <button
-                  type="submit"
-                  className="min-h-[42px] px-4 rounded-xl bg-[#132B54] text-white text-xs font-semibold cursor-pointer"
-                >
-                  {tr(lang, 'Buscar', 'Buscar')}
-                </button>
-              </form>
-            </div>
-          </div>
-        </div>
+        <ShopSwitcherModal
+          registeredShops={registeredShops}
+          activeShop={activeShop}
+          clientMemberShopSlugs={clientMemberShopSlugs}
+          customShopInput={customShopInput}
+          lang={lang}
+          onChangeCustomInput={setCustomShopInput}
+          onSelectShop={handleRequestSelectShop}
+          onNotifyNotFound={(q) =>
+            onNotify(
+              tr(
+                lang,
+                `No encontramos "${q}". Selecciona una barbería de la lista.`,
+                `Não encontramos "${q}". Selecione uma barbearia da lista.`,
+              ),
+              'error',
+            )
+          }
+          onClose={() => setShowShopSwitcherModal(false)}
+        />
       )}
 
       {/* Client Adherence Confirmation Modal (when switching to another barbershop) */}
       {pendingAdherenceShop && (
-        <div
-          role="dialog"
-          aria-modal="true"
-          aria-label={tr(lang, 'Confirmar adhesión como cliente', 'Confirmar adesão como cliente')}
-          className="fixed inset-0 z-50 bg-[#0B1730]/65 backdrop-blur-xs flex items-center justify-center p-4"
-        >
-          <div className="w-full max-w-md bg-white rounded-2xl border border-slate-200 overflow-hidden shadow-2xl">
-            <div className="h-[3px] w-full barber-pole-stripe" aria-hidden="true" />
-            <div className="p-6 space-y-4">
-              <div className="flex items-center gap-3">
-                <span className="w-11 h-11 rounded-2xl bg-[#EEF3FA] text-[#132B54] flex items-center justify-center shrink-0">
-                  <Store className="w-5 h-5 text-[#C82333]" />
-                </span>
-                <div>
-                  <h3 className="text-base font-bold text-[#132B54]">
-                    {tr(lang, 'Confirmar adhesión como cliente', 'Confirmar adesão como cliente')}
-                  </h3>
-                  <p className="text-xs text-slate-500">{pendingAdherenceShop.shopName}</p>
-                </div>
-              </div>
-              <p className="text-xs text-slate-600 leading-relaxed">
-                {tr(
-                  lang,
-                  `Estás ingresando a otra barbería que utiliza Barbershopstyle (${pendingAdherenceShop.shopName}). Confirma tu adhesión como cliente para ver su equipo de barberos, horarios disponibles y clave PIX de pago.`,
-                  `Você está entrando em outra barbearia que utiliza Barbershopstyle (${pendingAdherenceShop.shopName}). Confirme sua adesão como cliente para acessar os barbeiros, horários disponíveis e a chave PIX de pagamento.`,
-                )}
-              </p>
-              <div className="flex gap-2.5 pt-2">
-                <button
-                  type="button"
-                  onClick={() => setPendingAdherenceShop(null)}
-                  className="min-h-[44px] px-4 rounded-xl border border-slate-200 text-xs font-semibold text-slate-600 cursor-pointer"
-                >
-                  {tr(lang, 'Cancelar', 'Cancelar')}
-                </button>
-                <button
-                  type="button"
-                  onClick={() => {
-                    onConfirmShopAdherence(pendingAdherenceShop.slug);
-                    onNotify(
-                      tr(
-                        lang,
-                        `Adhesión confirmada en ${pendingAdherenceShop.shopName}.`,
-                        `Adesão confirmada na ${pendingAdherenceShop.shopName}.`,
-                      ),
-                    );
-                    setPendingAdherenceShop(null);
-                  }}
-                  className="flex-1 min-h-[44px] px-4 rounded-xl bg-[#C82333] hover:bg-[#A61B29] text-white text-xs font-bold inline-flex items-center justify-center gap-1.5 cursor-pointer"
-                >
-                  <CheckCircle2 className="w-4 h-4" />
-                  {tr(lang, 'Confirmar adhesión', 'Confirmar adesão')}
-                </button>
-              </div>
-            </div>
-          </div>
-        </div>
+        <PendingAdherenceModal
+          shop={pendingAdherenceShop}
+          lang={lang}
+          onCancel={() => setPendingAdherenceShop(null)}
+          onConfirm={(shop) => {
+            onConfirmShopAdherence(shop.slug);
+            onNotify(
+              tr(
+                lang,
+                `Adhesión confirmada en ${shop.shopName}.`,
+                `Adesão confirmada na ${shop.shopName}.`,
+              ),
+            );
+            setPendingAdherenceShop(null);
+          }}
+        />
       )}
 
       {documentAppointment && (

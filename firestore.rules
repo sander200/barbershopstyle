@@ -1,5 +1,71 @@
 rules_version = '2';
 
+// =============================================================================
+// Assumed Data Model (Multi-Tenant Barbershopstyle SaaS)
+// =============================================================================
+//
+// Collection: barbershops/{shopId}
+//   - shopId: string (required, immutable, matches doc ID, isValidId)
+//   - name: string (required, 2..100)
+//   - slug: string (required, 2..80, ^[a-z0-9\-]+$)
+//   - tagline: string (required, <= 180)
+//   - address: string (required, <= 180)
+//   - city: string (required, <= 80)
+//   - openingHours: string (required, <= 120)
+//   - receptionWhatsapp: string (required, 8..20, ^[0-9+()\-\s]+$)
+//   - whatsappDefaultMessage: string (required, <= 300)
+//   - paymentInstructions: string (required, <= 500)
+//   - pixKey: string (required, <= 120)
+//   - regionMode: string (required, 'auto' | 'BR' | 'VE')
+//   - pricesBRL: map (required, exact 6 service keys, each number > 0 && <= 100000)
+//   - pricesUSD: map (required, exact 6 service keys, each number > 0 && <= 10000)
+//   - active: bool (required, immutable for non-master shop admins)
+//   - createdAt: timestamp (required, immutable, == request.time on create)
+//   - updatedAt: timestamp (required, == request.time)
+//
+// Collection: clinicSettings/{clinicId} (legacy default shop doc: 'default')
+//   - clinicName, tagline, address, city, openingHours, receptionWhatsapp,
+//     whatsappDefaultMessage, telemedicineInstructions, zoomMeetingUrl?, updatedAt
+//
+// Collection: professionals/{professionalId}
+//   - name, specialty, crm, bio, avatarUrl, telemedicineEnabled,
+//     consultationDurationMin, availableHours, active, createdAt, updatedAt
+//   - shopId: string (optional on legacy docs, REQUIRED on create, isValidId,
+//     immutable for non-master admins)
+//
+// Collection: accessKeys/{keyHash} (SHA-256 hashed tokens, Master Admin managed)
+//   - label, keyHint, allowedEmail, role, tokenPurpose?, professionalId, shopId?,
+//     active, singleUse?, expiresAt?, usedByUid?, createdByUid, createdAt, updatedAt
+//
+// Collection: staffMembers/{uid} (RBAC + Tenant Source of Truth)
+//   - uid, email, displayName, role, professionalId, shopId?, accessKeyHash,
+//     active, createdAt, updatedAt
+//
+// Collection: bookedSlots/{slotId} (Non-PII double-booking & schedule block guard)
+//   - professionalId, date, time, patientUid, appointmentId, status, blockReason?,
+//     shopId (optional on legacy docs, REQUIRED on create, matches professional's shop),
+//     createdAt, updatedAt
+//
+// Collection: appointments/{appointmentId} (Strict PII & Tenant Isolation)
+//   - protocol, patientUid, patientName, patientEmail, patientWhatsapp,
+//     patientBirthDate, professionalId, professionalName, specialty, date, time,
+//     modality, status, triageCompleted, triage, diagnosis?, clinicalNotes,
+//     prescriptionSummary, whatsappSessionStartedAt, reminderSentAt?,
+//     zoomMeetingUrl?, shopId (optional on legacy docs, REQUIRED on create,
+//     immutable on update, matches professional's shop), createdAt, updatedAt
+//
+// Collection: tokenRequests/{requestId} (Exclusive Master Admin Inbox)
+//   - requesterUid, requesterName, requesterEmail, purpose, note, shopId?,
+//     shopName?, targetAdminEmail, status, emailDelivered, createdAt, updatedAt
+//
+// Collection: clientProfiles/{uid} (Cross-device client barbershop adherence)
+//   - uid: string (required, immutable, matches doc ID & auth.uid)
+//   - preferredShopId: string (required, isValidId)
+//   - adheredShopIds: list<string> (required, <= 30 items, valid shop IDs)
+//   - updatedAt: timestamp (required, == request.time)
+//
+// =============================================================================
+
 service cloud.firestore {
   match /databases/{database}/documents {
     // Global Safety Net (Default Deny)
@@ -8,7 +74,7 @@ service cloud.firestore {
     }
 
     // =========================================================================
-    // Global Primitives & Identity Helpers
+    // Global Primitives, Identity & Multi-Tenant RBAC Helpers
     // =========================================================================
     function isValidId(id) {
       return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
@@ -26,6 +92,14 @@ service cloud.firestore {
       return request.auth != null;
     }
 
+    function isAuthenticated() {
+      return isSignedIn();
+    }
+
+    function isOwner(userId) {
+      return isSignedIn() && request.auth.uid == userId;
+    }
+
     function isVerifiedUser() {
       return isSignedIn() && request.auth.token.email_verified == true;
     }
@@ -38,27 +112,115 @@ service cloud.firestore {
       return isMasterAdmin();
     }
 
-    function isAdmin() {
-      return isMasterAdmin() || (
-        isVerifiedUser() &&
+    function staffDoc() {
+      return get(/databases/$(database)/documents/staffMembers/$(request.auth.uid)).data;
+    }
+
+    function isActiveStaff() {
+      return isVerifiedUser() &&
         exists(/databases/$(database)/documents/staffMembers/$(request.auth.uid)) &&
-        get(/databases/$(database)/documents/staffMembers/$(request.auth.uid)).data.active == true &&
-        get(/databases/$(database)/documents/staffMembers/$(request.auth.uid)).data.role == 'admin'
+        staffDoc().active == true;
+    }
+
+    function staffShopId() {
+      return ('shopId' in staffDoc() && staffDoc().shopId is string && staffDoc().shopId.size() >= 1)
+        ? staffDoc().shopId
+        : 'default';
+    }
+
+    // Statically provable for Firestore `list` queries when passed `existing().shopId` directly.
+    function isStaffForShop(shopId) {
+      return isMasterAdmin() || (
+        isActiveStaff() &&
+        staffDoc().role in ['doctor', 'admin'] &&
+        staffShopId() == shopId
       );
     }
 
-    function isStaff() {
-      return isAdmin() || (
-        isVerifiedUser() &&
-        exists(/databases/$(database)/documents/staffMembers/$(request.auth.uid)) &&
-        get(/databases/$(database)/documents/staffMembers/$(request.auth.uid)).data.active == true &&
-        get(/databases/$(database)/documents/staffMembers/$(request.auth.uid)).data.role in ['doctor', 'admin']
+    // Statically provable for Firestore `list` queries when passed `existing().shopId` directly.
+    function isAdminForShop(shopId) {
+      return isMasterAdmin() || (
+        isActiveStaff() &&
+        staffDoc().role == 'admin' &&
+        staffShopId() == shopId
       );
+    }
+
+    // Shop-agnostic admin helper (kept only for non-tenant-scoped checks)
+    function isAdmin() {
+      return isMasterAdmin() || (
+        isActiveStaff() &&
+        staffDoc().role == 'admin'
+      );
+    }
+
+    function professionalShopId(professionalId) {
+      let profData = get(/databases/$(database)/documents/professionals/$(professionalId)).data;
+      return ('shopId' in profData && profData.shopId is string && profData.shopId.size() >= 1)
+        ? profData.shopId
+        : 'default';
+    }
+
+    function accessKeyShopId(keyHash) {
+      let keyData = get(/databases/$(database)/documents/accessKeys/$(keyHash)).data;
+      return ('shopId' in keyData && keyData.shopId is string && keyData.shopId.size() >= 1)
+        ? keyData.shopId
+        : 'default';
     }
 
     // =========================================================================
     // Validation Blueprints (Anti-Update-Gap & Boundary Guards)
     // =========================================================================
+    function isValidServicePriceMap(prices, maxVal) {
+      let serviceIds = [
+        'svc_corte_clasico',
+        'svc_barba_ritual',
+        'svc_combo_corte_barba',
+        'svc_combo_vip',
+        'svc_corte_infantil',
+        'svc_cejas_acabado'
+      ];
+      return prices is map &&
+        prices.keys().hasAll(serviceIds) &&
+        prices.keys().hasOnly(serviceIds) &&
+        prices.svc_corte_clasico is number && prices.svc_corte_clasico > 0 && prices.svc_corte_clasico <= maxVal &&
+        prices.svc_barba_ritual is number && prices.svc_barba_ritual > 0 && prices.svc_barba_ritual <= maxVal &&
+        prices.svc_combo_corte_barba is number && prices.svc_combo_corte_barba > 0 && prices.svc_combo_corte_barba <= maxVal &&
+        prices.svc_combo_vip is number && prices.svc_combo_vip > 0 && prices.svc_combo_vip <= maxVal &&
+        prices.svc_corte_infantil is number && prices.svc_corte_infantil > 0 && prices.svc_corte_infantil <= maxVal &&
+        prices.svc_cejas_acabado is number && prices.svc_cejas_acabado > 0 && prices.svc_cejas_acabado <= maxVal;
+    }
+
+    function isValidBarbershop(data) {
+      let fields = [
+        'shopId', 'name', 'slug', 'tagline', 'address', 'city', 'openingHours',
+        'receptionWhatsapp', 'whatsappDefaultMessage', 'paymentInstructions',
+        'pixKey', 'regionMode', 'pricesBRL', 'pricesUSD', 'active',
+        'createdAt', 'updatedAt'
+      ];
+      return data.keys().hasAll(fields) &&
+        data.keys().hasOnly(fields) &&
+        isValidId(data.shopId) &&
+        data.name is string && data.name.size() >= 2 && data.name.size() <= 100 &&
+        data.slug is string && data.slug.size() >= 2 && data.slug.size() <= 80 &&
+        data.slug.matches('^[a-z0-9\\-]+$') &&
+        data.tagline is string && data.tagline.size() <= 180 &&
+        data.address is string && data.address.size() <= 180 &&
+        data.city is string && data.city.size() <= 80 &&
+        data.openingHours is string && data.openingHours.size() <= 120 &&
+        data.receptionWhatsapp is string && data.receptionWhatsapp.size() >= 8 && data.receptionWhatsapp.size() <= 20 &&
+        data.receptionWhatsapp.matches('^[0-9+()\\-\\s]+$') &&
+        data.whatsappDefaultMessage is string && data.whatsappDefaultMessage.size() <= 300 &&
+        data.paymentInstructions is string && data.paymentInstructions.size() <= 500 &&
+        data.pixKey is string && data.pixKey.size() <= 120 &&
+        data.regionMode in ['auto', 'BR', 'VE'] &&
+        isValidServicePriceMap(data.pricesBRL, 100000) &&
+        isValidServicePriceMap(data.pricesUSD, 10000) &&
+        data.active is bool &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
     function isValidClinicSettings(data) {
       return data.keys().hasAll([
           'clinicName', 'tagline', 'address', 'city', 'openingHours',
@@ -91,7 +253,7 @@ service cloud.firestore {
         data.keys().hasOnly([
           'name', 'specialty', 'crm', 'bio', 'avatarUrl',
           'telemedicineEnabled', 'consultationDurationMin', 'availableHours',
-          'active', 'createdAt', 'updatedAt'
+          'active', 'shopId', 'createdAt', 'updatedAt'
         ]) &&
         data.name is string && data.name.size() >= 2 && data.name.size() <= 100 &&
         data.specialty is string && data.specialty.size() >= 2 && data.specialty.size() <= 80 &&
@@ -103,6 +265,7 @@ service cloud.firestore {
         data.availableHours is list && data.availableHours.size() >= 1 && data.availableHours.size() <= 16 &&
         data.availableHours[0] is string && data.availableHours[0].size() == 5 &&
         data.active is bool &&
+        (!('shopId' in data) || isValidId(data.shopId)) &&
         data.createdAt is timestamp &&
         data.updatedAt is timestamp;
     }
@@ -114,7 +277,8 @@ service cloud.firestore {
         ]) &&
         data.keys().hasOnly([
           'label', 'keyHint', 'allowedEmail', 'role', 'tokenPurpose', 'professionalId',
-          'active', 'singleUse', 'expiresAt', 'usedByUid', 'createdByUid', 'createdAt', 'updatedAt'
+          'shopId', 'active', 'singleUse', 'expiresAt', 'usedByUid', 'createdByUid',
+          'createdAt', 'updatedAt'
         ]) &&
         data.label is string && data.label.size() >= 2 && data.label.size() <= 80 &&
         data.keyHint is string && data.keyHint.size() >= 2 && data.keyHint.size() <= 24 &&
@@ -123,6 +287,7 @@ service cloud.firestore {
         (!('tokenPurpose' in data) || data.tokenPurpose in ['access', 'recovery']) &&
         data.professionalId is string && data.professionalId.size() <= 128 &&
         (data.professionalId == '' || isValidId(data.professionalId)) &&
+        (!('shopId' in data) || (data.shopId is string && isValidId(data.shopId))) &&
         data.active is bool &&
         (!('singleUse' in data) || data.singleUse is bool) &&
         (!('expiresAt' in data) || data.expiresAt is timestamp) &&
@@ -144,7 +309,7 @@ service cloud.firestore {
           'accessKeyHash', 'active', 'createdAt', 'updatedAt'
         ]) &&
         data.keys().hasOnly([
-          'uid', 'email', 'displayName', 'role', 'professionalId',
+          'uid', 'email', 'displayName', 'role', 'professionalId', 'shopId',
           'accessKeyHash', 'active', 'createdAt', 'updatedAt'
         ]) &&
         data.uid is string && data.uid.size() >= 1 && data.uid.size() <= 128 &&
@@ -153,6 +318,7 @@ service cloud.firestore {
         data.role in ['doctor', 'admin'] &&
         data.professionalId is string && data.professionalId.size() <= 128 &&
         (data.professionalId == '' || isValidId(data.professionalId)) &&
+        (!('shopId' in data) || (data.shopId is string && isValidId(data.shopId))) &&
         data.accessKeyHash is string && data.accessKeyHash.size() >= 16 && data.accessKeyHash.size() <= 128 &&
         isValidId(data.accessKeyHash) &&
         data.active is bool &&
@@ -167,7 +333,7 @@ service cloud.firestore {
         ]) &&
         data.keys().hasOnly([
           'professionalId', 'date', 'time', 'patientUid',
-          'appointmentId', 'status', 'blockReason', 'createdAt', 'updatedAt'
+          'appointmentId', 'status', 'blockReason', 'shopId', 'createdAt', 'updatedAt'
         ]) &&
         isValidId(data.professionalId) &&
         data.date is string && data.date.size() == 10 && data.date.matches('^[0-9]{4}-[0-9]{2}-[0-9]{2}$') &&
@@ -176,6 +342,7 @@ service cloud.firestore {
         isValidId(data.appointmentId) &&
         data.status in ['reserved', 'cancelled', 'blocked'] &&
         (!('blockReason' in data) || (data.blockReason is string && data.blockReason.size() <= 120)) &&
+        (!('shopId' in data) || isValidId(data.shopId)) &&
         data.createdAt is timestamp &&
         data.updatedAt is timestamp;
     }
@@ -217,7 +384,7 @@ service cloud.firestore {
           'patientBirthDate', 'professionalId', 'professionalName', 'specialty',
           'date', 'time', 'modality', 'status', 'triageCompleted', 'triage',
           'diagnosis', 'clinicalNotes', 'prescriptionSummary', 'whatsappSessionStartedAt',
-          'reminderSentAt', 'zoomMeetingUrl', 'createdAt', 'updatedAt'
+          'reminderSentAt', 'zoomMeetingUrl', 'shopId', 'createdAt', 'updatedAt'
         ]) &&
         data.protocol is string && data.protocol.size() >= 4 && data.protocol.size() <= 24 &&
         data.protocol.matches('^[A-Z0-9\\-]+$') &&
@@ -244,6 +411,7 @@ service cloud.firestore {
         data.whatsappSessionStartedAt is string && data.whatsappSessionStartedAt.size() <= 40 &&
         (!('reminderSentAt' in data) || (data.reminderSentAt is string && data.reminderSentAt.size() <= 40)) &&
         (!('zoomMeetingUrl' in data) || (data.zoomMeetingUrl is string && data.zoomMeetingUrl.size() <= 200)) &&
+        (!('shopId' in data) || isValidId(data.shopId)) &&
         data.createdAt is timestamp &&
         data.updatedAt is timestamp;
     }
@@ -255,13 +423,16 @@ service cloud.firestore {
         ]) &&
         data.keys().hasOnly([
           'requesterUid', 'requesterName', 'requesterEmail', 'purpose',
-          'note', 'targetAdminEmail', 'status', 'emailDelivered', 'createdAt', 'updatedAt'
+          'note', 'shopId', 'shopName', 'targetAdminEmail', 'status', 'emailDelivered',
+          'createdAt', 'updatedAt'
         ]) &&
         data.requesterUid is string && data.requesterUid.size() >= 1 && data.requesterUid.size() <= 128 &&
         data.requesterName is string && data.requesterName.size() >= 2 && data.requesterName.size() <= 100 &&
         data.requesterEmail is string && data.requesterEmail.size() >= 3 && data.requesterEmail.size() <= 120 &&
         data.purpose in ['access', 'recovery'] &&
         data.note is string && data.note.size() <= 300 &&
+        (!('shopId' in data) || (data.shopId is string && data.shopId.size() <= 128 && (data.shopId == '' || isValidId(data.shopId)))) &&
+        (!('shopName' in data) || (data.shopName is string && data.shopName.size() <= 100)) &&
         data.targetAdminEmail == 'beisander2@gmail.com' &&
         data.status in ['pending', 'issued', 'dismissed'] &&
         data.emailDelivered is bool &&
@@ -269,11 +440,62 @@ service cloud.firestore {
         data.updatedAt is timestamp;
     }
 
+    function isValidClientProfile(data) {
+      let fields = ['uid', 'preferredShopId', 'adheredShopIds', 'updatedAt'];
+      return data.keys().hasAll(fields) &&
+        data.keys().hasOnly(fields) &&
+        isValidId(data.uid) &&
+        isValidId(data.preferredShopId) &&
+        data.adheredShopIds is list &&
+        data.adheredShopIds.size() <= 30 &&
+        (data.adheredShopIds.size() == 0 || (
+          isValidId(data.adheredShopIds[0]) &&
+          isValidId(data.adheredShopIds[data.adheredShopIds.size() - 1])
+        )) &&
+        data.updatedAt is timestamp;
+    }
+
     // =========================================================================
     // Collection Rules
     // =========================================================================
 
-    // 1. Clinic Public Settings (single doc: default)
+    // 0. Multi-Tenant Barbershops Registry (Storefront + Regional Pricing + Tenant Root)
+    match /barbershops/{shopId} {
+      allow get: if isValidId(shopId) && (existing().active == true || isAdminForShop(shopId));
+      allow list: if existing().active == true || isMasterAdmin();
+      allow create: if isMasterAdmin() &&
+        isValidId(shopId) &&
+        incoming().shopId == shopId &&
+        isValidBarbershop(incoming()) &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time;
+      allow update: if isVerifiedUser() &&
+        isValidId(shopId) &&
+        isValidBarbershop(incoming()) &&
+        incoming().shopId == existing().shopId &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time && (
+          (
+            isMasterAdmin() &&
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'name', 'slug', 'tagline', 'address', 'city', 'openingHours',
+              'receptionWhatsapp', 'whatsappDefaultMessage', 'paymentInstructions',
+              'pixKey', 'regionMode', 'pricesBRL', 'pricesUSD', 'active', 'updatedAt'
+            ])
+          ) || (
+            isAdminForShop(shopId) &&
+            incoming().active == existing().active &&
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'name', 'slug', 'tagline', 'address', 'city', 'openingHours',
+              'receptionWhatsapp', 'whatsappDefaultMessage', 'paymentInstructions',
+              'pixKey', 'regionMode', 'pricesBRL', 'pricesUSD', 'updatedAt'
+            ])
+          )
+        );
+      allow delete: if isMasterAdmin() && isValidId(shopId) && shopId != 'default';
+    }
+
+    // 1. Clinic / Default Barbershop Public Settings (single doc: default)
     match /clinicSettings/{clinicId} {
       allow get: if isValidId(clinicId) && clinicId == 'default';
       allow list: if false;
@@ -282,13 +504,13 @@ service cloud.firestore {
         clinicId == 'default' &&
         isValidClinicSettings(incoming()) &&
         incoming().updatedAt == request.time &&
-        isAdmin();
+        isAdminForShop('default');
       allow update: if isVerifiedUser() &&
         isValidId(clinicId) &&
         clinicId == 'default' &&
         isValidClinicSettings(incoming()) &&
         incoming().updatedAt == request.time &&
-        isAdmin() &&
+        isAdminForShop('default') &&
         incoming().diff(existing()).affectedKeys().hasOnly([
           'clinicName', 'tagline', 'address', 'city', 'openingHours',
           'receptionWhatsapp', 'whatsappDefaultMessage', 'telemedicineInstructions',
@@ -297,30 +519,57 @@ service cloud.firestore {
       allow delete: if false;
     }
 
-    // 2. Public Directory of Clinic Professionals (No personal PII)
+    // 2. Public Directory of Barbershop Professionals (Tenant-Scoped Management, No Personal PII)
     match /professionals/{professionalId} {
-      allow get: if isValidId(professionalId) && (existing().active == true || isAdmin());
-      allow list: if existing().active == true || isAdmin();
+      allow get: if isValidId(professionalId) && (
+        existing().active == true ||
+        isMasterAdmin() ||
+        ('shopId' in existing() && isAdminForShop(existing().shopId))
+      );
+      allow list: if existing().active == true ||
+        isMasterAdmin() ||
+        isAdminForShop(existing().shopId);
       allow create: if isVerifiedUser() &&
         isValidId(professionalId) &&
         isValidProfessional(incoming()) &&
+        ('shopId' in incoming()) &&
+        isValidId(incoming().shopId) &&
+        (incoming().shopId == 'default' || existsAfter(/databases/$(database)/documents/barbershops/$(incoming().shopId))) &&
         incoming().createdAt == request.time &&
         incoming().updatedAt == request.time &&
-        isAdmin();
+        isAdminForShop(incoming().shopId);
       allow update: if isVerifiedUser() &&
         isValidId(professionalId) &&
         isValidProfessional(incoming()) &&
         incoming().createdAt == existing().createdAt &&
-        incoming().updatedAt == request.time &&
-        isAdmin() &&
-        incoming().diff(existing()).affectedKeys().hasOnly([
-          'name', 'specialty', 'crm', 'bio', 'avatarUrl',
-          'telemedicineEnabled', 'consultationDurationMin', 'availableHours', 'active', 'updatedAt'
-        ]);
-      allow delete: if isValidId(professionalId) && isAdmin();
+        incoming().updatedAt == request.time && (
+          (
+            isMasterAdmin() &&
+            (!('shopId' in incoming()) || incoming().shopId == 'default' || existsAfter(/databases/$(database)/documents/barbershops/$(incoming().shopId))) &&
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'name', 'specialty', 'crm', 'bio', 'avatarUrl',
+              'telemedicineEnabled', 'consultationDurationMin', 'availableHours',
+              'active', 'shopId', 'updatedAt'
+            ])
+          ) || (
+            ('shopId' in existing()) &&
+            isAdminForShop(existing().shopId) &&
+            ('shopId' in incoming()) &&
+            incoming().shopId == existing().shopId &&
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'name', 'specialty', 'crm', 'bio', 'avatarUrl',
+              'telemedicineEnabled', 'consultationDurationMin', 'availableHours',
+              'active', 'updatedAt'
+            ])
+          )
+        );
+      allow delete: if isValidId(professionalId) && (
+        isMasterAdmin() ||
+        ('shopId' in existing() && isAdminForShop(existing().shopId))
+      );
     }
 
-    // 3. Hashed Clinic Access Keys (Master Admin Exclusive Management + Expiration + Single-Use)
+    // 3. Hashed Barbershop Access Keys (Master Admin Exclusive Management + Expiration + Single-Use)
     match /accessKeys/{keyHash} {
       allow get: if isVerifiedUser() &&
         isValidId(keyHash) && (
@@ -344,7 +593,7 @@ service cloud.firestore {
             isMasterAdmin() &&
             incoming().diff(existing()).affectedKeys().hasOnly([
               'label', 'allowedEmail', 'role', 'tokenPurpose', 'professionalId',
-              'active', 'singleUse', 'expiresAt', 'usedByUid', 'updatedAt'
+              'shopId', 'active', 'singleUse', 'expiresAt', 'usedByUid', 'updatedAt'
             ])
           ) || (
             isAccessKeyUsable(existing()) &&
@@ -358,7 +607,7 @@ service cloud.firestore {
       allow delete: if isValidId(keyHash) && isMasterAdmin();
     }
 
-    // 4. Verified Clinic Staff Members (RBAC Source of Truth)
+    // 4. Verified Barbershop Staff Members (RBAC & Tenant Source of Truth)
     match /staffMembers/{uid} {
       allow get: if isVerifiedUser() && isValidId(uid) && (request.auth.uid == uid || isMasterAdmin());
       allow list: if isMasterAdmin();
@@ -373,8 +622,10 @@ service cloud.firestore {
             incoming().email == request.auth.token.email &&
             incoming().role == 'doctor' &&
             incoming().active == true &&
+            ('shopId' in incoming()) &&
             exists(/databases/$(database)/documents/accessKeys/$(incoming().accessKeyHash)) &&
-            isAccessKeyUsable(get(/databases/$(database)/documents/accessKeys/$(incoming().accessKeyHash)).data)
+            isAccessKeyUsable(get(/databases/$(database)/documents/accessKeys/$(incoming().accessKeyHash)).data) &&
+            incoming().shopId == accessKeyShopId(incoming().accessKeyHash)
           )
         );
       allow update: if isVerifiedUser() &&
@@ -384,40 +635,56 @@ service cloud.firestore {
         incoming().email == existing().email &&
         incoming().createdAt == existing().createdAt &&
         incoming().updatedAt == request.time && (
-          isMasterAdmin() || (
+          (
+            isMasterAdmin() &&
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'displayName', 'role', 'professionalId', 'shopId',
+              'accessKeyHash', 'active', 'updatedAt'
+            ])
+          ) || (
             request.auth.uid == uid &&
+            (!('shopId' in existing()) ? !('shopId' in incoming()) : (('shopId' in incoming()) && incoming().shopId == existing().shopId)) &&
             incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'updatedAt'])
           ) || (
             request.auth.uid == uid &&
             incoming().role == existing().role &&
             incoming().active == true &&
+            (!('shopId' in existing()) ? !('shopId' in incoming()) : (('shopId' in incoming()) && incoming().shopId == existing().shopId)) &&
             incoming().diff(existing()).affectedKeys().hasOnly(['accessKeyHash', 'updatedAt']) &&
             exists(/databases/$(database)/documents/accessKeys/$(incoming().accessKeyHash)) &&
-            isAccessKeyUsable(get(/databases/$(database)/documents/accessKeys/$(incoming().accessKeyHash)).data)
+            isAccessKeyUsable(get(/databases/$(database)/documents/accessKeys/$(incoming().accessKeyHash)).data) &&
+            accessKeyShopId(incoming().accessKeyHash) == (('shopId' in existing() && existing().shopId is string && existing().shopId.size() >= 1) ? existing().shopId : 'default')
           )
         );
       allow delete: if isValidId(uid) && isMasterAdmin();
     }
 
-    // 5. Booked & Blocked Time Slots (Non-PII Double-Booking & Schedule Block Guard)
+    // 5. Booked & Blocked Time Slots (Non-PII Double-Booking & Tenant-Scoped Schedule Block Guard)
     match /bookedSlots/{slotId} {
       allow get: if isSignedIn() && isValidId(slotId);
-      allow list: if isSignedIn() && (existing().status in ['reserved', 'blocked'] || isStaff());
+      allow list: if isSignedIn() && (
+        existing().status in ['reserved', 'blocked'] ||
+        isMasterAdmin() ||
+        isStaffForShop(existing().shopId)
+      );
       allow create: if isSignedIn() &&
         isValidId(slotId) &&
         isValidBookedSlot(incoming()) &&
+        ('shopId' in incoming()) &&
+        isValidId(incoming().shopId) &&
         incoming().createdAt == request.time &&
         incoming().updatedAt == request.time &&
-        exists(/databases/$(database)/documents/professionals/$(incoming().professionalId)) && (
-          // Patient or Staff reserving an appointment slot atomically
+        exists(/databases/$(database)/documents/professionals/$(incoming().professionalId)) &&
+        incoming().shopId == professionalShopId(incoming().professionalId) && (
+          // Client or Shop Staff reserving an appointment slot atomically
           (
             incoming().status == 'reserved' &&
-            (incoming().patientUid == request.auth.uid || isStaff()) &&
+            (incoming().patientUid == request.auth.uid || isStaffForShop(incoming().shopId)) &&
             existsAfter(/databases/$(database)/documents/appointments/$(incoming().appointmentId))
           ) ||
-          // Staff blocking a schedule slot or vacation day
+          // Shop Staff blocking a schedule slot or vacation day for their own shop
           (
-            isStaff() &&
+            isStaffForShop(incoming().shopId) &&
             incoming().status == 'blocked' &&
             incoming().patientUid == request.auth.uid &&
             incoming().appointmentId == 'blocked'
@@ -429,40 +696,63 @@ service cloud.firestore {
         incoming().professionalId == existing().professionalId &&
         incoming().date == existing().date &&
         incoming().time == existing().time &&
+        (!('shopId' in existing()) || (('shopId' in incoming()) && incoming().shopId == existing().shopId)) &&
         incoming().createdAt == existing().createdAt &&
         incoming().updatedAt == request.time && (
-          isAdmin() || (
+          (
+            isMasterAdmin() &&
+            incoming().diff(existing()).affectedKeys().hasOnly(['status', 'blockReason', 'shopId', 'updatedAt'])
+          ) || (
+            ('shopId' in existing()) &&
+            isAdminForShop(existing().shopId) &&
+            incoming().diff(existing()).affectedKeys().hasOnly(['status', 'blockReason', 'updatedAt'])
+          ) || (
             existing().status == 'reserved' &&
             incoming().status == 'cancelled' &&
             incoming().patientUid == existing().patientUid &&
             incoming().appointmentId == existing().appointmentId &&
             incoming().diff(existing()).affectedKeys().hasOnly(['status', 'updatedAt']) &&
-            (existing().patientUid == request.auth.uid || isStaff())
+            (
+              existing().patientUid == request.auth.uid ||
+              isMasterAdmin() ||
+              ('shopId' in existing() && isStaffForShop(existing().shopId))
+            )
           ) || (
-            isStaff() &&
+            (isMasterAdmin() || ('shopId' in existing() && isStaffForShop(existing().shopId))) &&
             existing().status == 'blocked' &&
             incoming().status in ['blocked', 'cancelled'] &&
             incoming().diff(existing()).affectedKeys().hasOnly(['status', 'blockReason', 'updatedAt'])
           )
         );
       allow delete: if isSignedIn() &&
-        isValidId(slotId) &&
-        (existing().patientUid == request.auth.uid || isStaff() || isAdmin());
+        isValidId(slotId) && (
+          existing().patientUid == request.auth.uid ||
+          isMasterAdmin() ||
+          ('shopId' in existing() && isStaffForShop(existing().shopId))
+        );
     }
 
-    // 6. Appointments & Pre-Consultation Triage (Strict PII Isolation)
+    // 6. Appointments & Payment/Style Triage (Strict PII & Multi-Tenant Isolation)
     match /appointments/{appointmentId} {
       allow get: if isSignedIn() &&
-        isValidId(appointmentId) &&
-        (existing().patientUid == request.auth.uid || isStaff() || isAdmin());
-      allow list: if isSignedIn() &&
-        (existing().patientUid == request.auth.uid || isStaff() || isAdmin());
+        isValidId(appointmentId) && (
+          existing().patientUid == request.auth.uid ||
+          isMasterAdmin() ||
+          ('shopId' in existing() && isStaffForShop(existing().shopId))
+        );
+      allow list: if isSignedIn() && (
+        existing().patientUid == request.auth.uid ||
+        isMasterAdmin() ||
+        isStaffForShop(existing().shopId)
+      );
       allow create: if isSignedIn() &&
         isValidId(appointmentId) &&
         isValidAppointment(incoming()) &&
+        ('shopId' in incoming()) &&
+        isValidId(incoming().shopId) &&
         (
           incoming().patientUid == request.auth.uid ||
-          (isStaff() && incoming().patientUid.matches('^manual_[a-zA-Z0-9_\\-]+$'))
+          (isStaffForShop(incoming().shopId) && incoming().patientUid.matches('^manual_[a-zA-Z0-9_\\-]+$'))
         ) &&
         incoming().status in ['scheduled', 'triage_completed'] &&
         incoming().clinicalNotes == '' &&
@@ -470,19 +760,40 @@ service cloud.firestore {
         incoming().whatsappSessionStartedAt == '' &&
         incoming().createdAt == request.time &&
         incoming().updatedAt == request.time &&
-        exists(/databases/$(database)/documents/professionals/$(incoming().professionalId));
+        exists(/databases/$(database)/documents/professionals/$(incoming().professionalId)) &&
+        incoming().shopId == professionalShopId(incoming().professionalId);
       allow update: if isSignedIn() &&
         isValidId(appointmentId) &&
         isValidAppointment(incoming()) &&
         incoming().patientUid == existing().patientUid &&
         incoming().professionalId == existing().professionalId &&
         incoming().protocol == existing().protocol &&
+        (!('shopId' in existing()) || (('shopId' in incoming()) && incoming().shopId == existing().shopId)) &&
         incoming().createdAt == existing().createdAt &&
         incoming().updatedAt == request.time && (
-          isAdmin() || (
+          (
+            isMasterAdmin() &&
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'patientName', 'patientEmail', 'patientWhatsapp', 'patientBirthDate',
+              'professionalName', 'specialty', 'date', 'time', 'modality', 'status',
+              'triageCompleted', 'triage', 'diagnosis', 'clinicalNotes',
+              'prescriptionSummary', 'whatsappSessionStartedAt', 'reminderSentAt',
+              'zoomMeetingUrl', 'shopId', 'updatedAt'
+            ])
+          ) || (
+            ('shopId' in existing()) &&
+            isAdminForShop(existing().shopId) &&
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'patientName', 'patientEmail', 'patientWhatsapp', 'patientBirthDate',
+              'professionalName', 'specialty', 'date', 'time', 'modality', 'status',
+              'triageCompleted', 'triage', 'diagnosis', 'clinicalNotes',
+              'prescriptionSummary', 'whatsappSessionStartedAt', 'reminderSentAt',
+              'zoomMeetingUrl', 'updatedAt'
+            ])
+          ) || (
             existing().status != 'completed' &&
             existing().status != 'cancelled' && (
-              // Action 1: Patient completes or updates pre-consultation triage
+              // Action 1: Client completes or updates pre-consultation triage / payment proof
               (
                 existing().patientUid == request.auth.uid &&
                 existing().status in ['scheduled', 'triage_completed'] &&
@@ -490,13 +801,13 @@ service cloud.firestore {
                 incoming().triageCompleted == true &&
                 incoming().diff(existing()).affectedKeys().hasOnly(['triage', 'triageCompleted', 'status', 'updatedAt'])
               ) ||
-              // Action 2: Patient cancels their own upcoming appointment
+              // Action 2: Client cancels their own upcoming appointment
               (
                 existing().patientUid == request.auth.uid &&
                 incoming().status == 'cancelled' &&
                 incoming().diff(existing()).affectedKeys().hasOnly(['status', 'updatedAt'])
               ) ||
-              // Action 2b: Patient confirms 1-hour attendance on their confirmed appointment
+              // Action 2b: Client confirms 1-hour attendance on their confirmed appointment
               (
                 existing().patientUid == request.auth.uid &&
                 existing().status == 'in_progress' &&
@@ -504,9 +815,10 @@ service cloud.firestore {
                 incoming().triageCompleted == existing().triageCompleted &&
                 incoming().diff(existing()).affectedKeys().hasOnly(['whatsappSessionStartedAt', 'updatedAt'])
               ) ||
-              // Action 3: Verified medical professional manages consultation, rescheduling, diagnosis, notes, Zoom link, and reminders
+              // Action 3: Verified shop staff manages appointment, rescheduling, deposit validation, notes, and reminders
               (
-                isStaff() &&
+                ('shopId' in existing()) &&
+                isStaffForShop(existing().shopId) &&
                 incoming().diff(existing()).affectedKeys().hasOnly([
                   'date', 'time', 'modality', 'status', 'diagnosis',
                   'clinicalNotes', 'prescriptionSummary', 'whatsappSessionStartedAt',
@@ -516,7 +828,10 @@ service cloud.firestore {
             )
           )
         );
-      allow delete: if isValidId(appointmentId) && isAdmin();
+      allow delete: if isValidId(appointmentId) && (
+        isMasterAdmin() ||
+        ('shopId' in existing() && isAdminForShop(existing().shopId))
+      );
     }
 
     // 7. Professional Token Requests (Exclusive Master Admin Inbox for beisander2@gmail.com)
@@ -540,6 +855,28 @@ service cloud.firestore {
         isMasterAdmin() &&
         incoming().diff(existing()).affectedKeys().hasOnly(['status', 'updatedAt']);
       allow delete: if isValidId(requestId) && isMasterAdmin();
+    }
+
+    // 8. Client Profiles (Cross-Device Multi-Barbershop Adherence, Strict Owner Isolation)
+    match /clientProfiles/{uid} {
+      allow get: if isSignedIn() && isValidId(uid) && request.auth.uid == uid;
+      allow list: if false;
+      allow create: if isSignedIn() &&
+        isValidId(uid) &&
+        request.auth.uid == uid &&
+        isValidClientProfile(incoming()) &&
+        incoming().uid == uid &&
+        incoming().updatedAt == request.time;
+      allow update: if isSignedIn() &&
+        isValidId(uid) &&
+        request.auth.uid == uid &&
+        isValidClientProfile(incoming()) &&
+        incoming().uid == existing().uid &&
+        incoming().updatedAt == request.time &&
+        incoming().diff(existing()).affectedKeys().hasOnly([
+          'preferredShopId', 'adheredShopIds', 'updatedAt'
+        ]);
+      allow delete: if false;
     }
   }
 }

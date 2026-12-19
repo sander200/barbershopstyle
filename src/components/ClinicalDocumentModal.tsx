@@ -17,6 +17,8 @@ import {
   sha256Hex,
 } from '../utils/crypto';
 import { getStatusLabel, parseRegionalConfig, tr, type AppLanguage } from '../utils/i18n';
+import { saveOrShareBinaryFile } from '../utils/platform';
+import { useEscapeKey } from '../hooks/useEscapeKey';
 
 export type DocumentTemplateType = 'comprobante_reserva';
 
@@ -44,6 +46,7 @@ export function ClinicalDocumentModal({
   );
   const [verificationHash, setVerificationHash] = useState('');
   const [downloadingPdf, setDownloadingPdf] = useState(false);
+  useEscapeKey(true, onClose);
 
   const pricing = extractServicePricing(appointment, currency);
   const cur = pricing.currency;
@@ -321,7 +324,19 @@ export function ClinicalDocumentModal({
         );
       }
 
-      doc.save(`comprobante-${appointment.protocol.toLowerCase()}.pdf`);
+      const pdfFilename = `comprobante-${appointment.protocol.toLowerCase()}.pdf`;
+      const pdfBytes = doc.output('arraybuffer');
+      await saveOrShareBinaryFile({
+        filename: pdfFilename,
+        mimeType: 'application/pdf',
+        data: pdfBytes,
+        shareTitle: tr(
+          lang,
+          `Comprobante ${appointment.protocol}`,
+          `Comprovante ${appointment.protocol}`,
+        ),
+        shareText: `${clinicSettings.clinicName || 'Barbershopstyle'} · ${appointment.protocol}`,
+      });
     } finally {
       setDownloadingPdf(false);
     }
@@ -336,7 +351,7 @@ export function ClinicalDocumentModal({
         'Comprobante de reserva Barbershopstyle',
         'Comprovante de reserva Barbershopstyle',
       )}
-      className="fixed inset-0 z-50 bg-[#0B1730]/60 backdrop-blur-[1px] flex items-center justify-center p-2 sm:p-4 overflow-y-auto"
+      className="fixed inset-0 z-50 bg-[#0B1730]/60 backdrop-blur-[1px] flex items-center justify-center p-2 sm:p-4 overflow-y-auto overscroll-contain"
     >
       <div className="bg-white border border-slate-200 rounded-2xl max-w-3xl w-full max-h-[94vh] flex flex-col overflow-hidden">
         <div className="h-[3px] w-full barber-pole-stripe no-print shrink-0" aria-hidden="true" />

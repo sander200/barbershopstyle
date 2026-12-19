@@ -4,17 +4,33 @@ import { AlertCircle, CheckCircle2, X } from 'lucide-react';
 import { auth, googleProvider } from './firebase';
 import {
   BOOTSTRAP_ADMIN_EMAIL,
+  DEFAULT_BARBERSHOP,
   DEFAULT_CLINIC_SETTINGS,
   DEFAULT_PROFESSIONALS,
+  DEFAULT_SHOP_ID,
 } from './data/defaults';
 import {
   ensureClinicInitializedForAdmin,
+  fetchActiveBarbershops,
   fetchActiveProfessionals,
+  fetchClientProfile,
   fetchClinicSettings,
   fetchStaffMember,
+  saveClientProfile,
 } from './services/clinicService';
-import type { BarbershopProfile, ClinicSettings, Professional, StaffMember } from './types/clinic';
-import { getRegisteredBarbershops, normalizeShopSlug } from './utils/crypto';
+import type {
+  Barbershop,
+  BarbershopProfile,
+  ClinicSettings,
+  Professional,
+  StaffMember,
+} from './types/clinic';
+import {
+  barbershopToClinicSettings,
+  barbershopToRegionalConfig,
+  getRegisteredBarbershops,
+  normalizeShopSlug,
+} from './utils/crypto';
 import {
   detectRegionByLocation,
   getLocalizedServices,
@@ -25,6 +41,7 @@ import {
   tr,
   type AppLanguage,
 } from './utils/i18n';
+import { initNativeMobileShell, isNativePlatform } from './utils/platform';
 import { ErrorBoundary } from './components/ErrorBoundary';
 import { PatientPortal } from './components/PatientPortal';
 import { ProfessionalLogin } from './components/ProfessionalLogin';
@@ -71,6 +88,16 @@ function isOperatorRouteRequested(): boolean {
   );
 }
 
+function getConfirmParamFromLocation(): string | null {
+  try {
+    const params = new URLSearchParams(window.location.search);
+    const id = params.get('confirm')?.trim();
+    return id && /^[a-zA-Z0-9_-]{4,128}$/.test(id) ? id : null;
+  } catch {
+    return null;
+  }
+}
+
 function loadClientShopSlugs(storageKey: string): string[] {
   try {
     const raw = window.localStorage.getItem(storageKey);
@@ -90,7 +117,7 @@ function saveClientShopSlugs(storageKey: string, slugs: string[]): void {
   }
 }
 
-function MedicareApp() {
+function BarbershopstyleApp() {
   const [view, setView] = useState<AppView>(() => {
     if (isAdminRouteRequested()) return 'admin';
     if (isOperatorRouteRequested()) return 'staff-login';
@@ -101,30 +128,28 @@ function MedicareApp() {
   const [staffMember, setStaffMember] = useState<StaffMember | null>(null);
 
   const [clinicSettings, setClinicSettings] = useState<ClinicSettings>(DEFAULT_CLINIC_SETTINGS);
+  const [barbershops, setBarbershops] = useState<Barbershop[]>([DEFAULT_BARBERSHOP]);
   const [professionals, setProfessionals] = useState<Professional[]>(DEFAULT_PROFESSIONALS);
   const [clinicInitialized, setClinicInitialized] = useState(false);
+  const [pendingConfirmAppointmentId, setPendingConfirmAppointmentId] = useState<string | null>(() =>
+    getConfirmParamFromLocation(),
+  );
 
   // Automatic location detection (BR -> PT-BR / R$, VE -> ES-VE / $) + manual PT/ES override
   const detectedRegion = useMemo(() => detectRegionByLocation(), []);
-  const regionalConfig = useMemo(
+  const legacyRegionalConfig = useMemo(
     () => parseRegionalConfig(clinicSettings.zoomMeetingUrl),
     [clinicSettings.zoomMeetingUrl],
   );
-  const effectiveRegion = useMemo(
-    () => resolveEffectiveRegion(regionalConfig, detectedRegion),
-    [regionalConfig, detectedRegion],
-  );
-  const currency = useMemo(() => regionToCurrency(effectiveRegion), [effectiveRegion]);
-  const [manualLang, setManualLang] = useState<AppLanguage | null>(null);
-  const lang: AppLanguage = manualLang || regionToLanguage(effectiveRegion);
 
-  // Multi-barbershop tenant separation & client adherence state
+  // Real Multi-barbershop tenant list (from Firestore `barbershops/{shopId}` with legacy fallback)
   const registeredShops = useMemo<BarbershopProfile[]>(
-    () => getRegisteredBarbershops(professionals, clinicSettings, regionalConfig),
-    [professionals, clinicSettings, regionalConfig],
+    () => getRegisteredBarbershops(professionals, clinicSettings, legacyRegionalConfig, barbershops),
+    [professionals, clinicSettings, legacyRegionalConfig, barbershops],
   );
 
-  const primaryShopSlug = registeredShops[0]?.slug || normalizeShopSlug(clinicSettings.clinicName);
+  const primaryShop = registeredShops[0];
+  const primaryShopSlug = primaryShop?.slug || normalizeShopSlug(clinicSettings.clinicName);
   const [activeShopSlug, setActiveShopSlug] = useState<string>(() => {
     try {
       return window.localStorage.getItem('barbershopstyle_active_shop') || '';
@@ -143,34 +168,131 @@ function MedicareApp() {
     const guestLoaded = user ? loadClientShopSlugs('barbershopstyle_client_shops_guest') : [];
     const merged = Array.from(new Set([...loaded, ...guestLoaded]));
     setClientMemberShopSlugs(merged);
-  }, [membershipKey, user?.uid]);
+  }, [membershipKey, user]);
+
+  // Sync signed-in client's barbershop adherence from Firestore `clientProfiles/{uid}`
+  useEffect(() => {
+    if (!user) return;
+    let active = true;
+    void fetchClientProfile(user.uid).then((profile) => {
+      if (!active || !profile) return;
+      const slugMap = new Map(registeredShops.map((s) => [s.shopId, s.slug]));
+      const remoteSlugs = (profile.adheredShopIds || [])
+        .map((id) => slugMap.get(id) || id)
+        .filter(Boolean);
+      if (remoteSlugs.length > 0) {
+        setClientMemberShopSlugs((prev) => {
+          const next = Array.from(new Set([...prev, ...remoteSlugs]));
+          saveClientShopSlugs(membershipKey, next);
+          return next;
+        });
+      }
+      if (profile.preferredShopId) {
+        const preferredSlug = slugMap.get(profile.preferredShopId);
+        if (preferredSlug) {
+          setActiveShopSlug((prev) => prev || preferredSlug);
+        }
+      }
+    });
+    return () => {
+      active = false;
+    };
+  }, [user, registeredShops, membershipKey]);
 
   const activeShop = useMemo<BarbershopProfile>(() => {
-    const matched = registeredShops.find((s) => s.slug === activeShopSlug);
+    const matched = registeredShops.find(
+      (s) => s.slug === activeShopSlug || s.shopId === activeShopSlug,
+    );
     if (matched) return matched;
     return (
       registeredShops[0] || {
+        shopId: DEFAULT_SHOP_ID,
         shopName: clinicSettings.clinicName || 'Barbershopstyle',
         slug: primaryShopSlug,
-        pixKey: regionalConfig.pixKey,
+        tagline: clinicSettings.tagline,
+        address: clinicSettings.address,
+        city: clinicSettings.city,
+        openingHours: clinicSettings.openingHours,
+        receptionWhatsapp: clinicSettings.receptionWhatsapp,
+        whatsappDefaultMessage: clinicSettings.whatsappDefaultMessage,
+        paymentInstructions: clinicSettings.telemedicineInstructions,
+        pixKey: legacyRegionalConfig.pixKey,
+        regionMode: legacyRegionalConfig.mode,
+        pricesBRL: legacyRegionalConfig.pricesBRL,
+        pricesUSD: legacyRegionalConfig.pricesUSD,
+        active: true,
         barbers: professionals,
       }
     );
-  }, [registeredShops, activeShopSlug, clinicSettings.clinicName, primaryShopSlug, regionalConfig.pixKey, professionals]);
+  }, [
+    registeredShops,
+    activeShopSlug,
+    clinicSettings,
+    primaryShopSlug,
+    legacyRegionalConfig,
+    professionals,
+  ]);
+
+  // Per-shop regional config & settings for the Client Portal
+  const activeRegionalConfig = useMemo(
+    () => barbershopToRegionalConfig(activeShop),
+    [activeShop],
+  );
+  const activeShopClinicSettings = useMemo(
+    () => barbershopToClinicSettings(activeShop, clinicSettings),
+    [activeShop, clinicSettings],
+  );
+
+  // Tenant shop strictly assigned to the authenticated Staff/Barber in ProfessionalDashboard
+  const staffShop = useMemo<BarbershopProfile>(() => {
+    const assignedId = staffMember?.shopId || DEFAULT_SHOP_ID;
+    return (
+      registeredShops.find((s) => s.shopId === assignedId) ||
+      registeredShops.find((s) => s.shopId === DEFAULT_SHOP_ID) ||
+      activeShop
+    );
+  }, [registeredShops, staffMember?.shopId, activeShop]);
+
+  const staffRegionalConfig = useMemo(() => barbershopToRegionalConfig(staffShop), [staffShop]);
+  const staffClinicSettings = useMemo(
+    () => barbershopToClinicSettings(staffShop, clinicSettings),
+    [staffShop, clinicSettings],
+  );
+
+  const regionalConfigForView =
+    view === 'staff-dashboard' ? staffRegionalConfig : activeRegionalConfig;
+  const effectiveRegion = useMemo(
+    () => resolveEffectiveRegion(regionalConfigForView, detectedRegion),
+    [regionalConfigForView, detectedRegion],
+  );
+  const currency = useMemo(() => regionToCurrency(effectiveRegion), [effectiveRegion]);
+  const [manualLang, setManualLang] = useState<AppLanguage | null>(null);
+  const lang: AppLanguage = manualLang || regionToLanguage(effectiveRegion);
 
   const handleConfirmShopAdherence = useCallback(
-    (shopSlug: string) => {
-      const next = Array.from(new Set([...clientMemberShopSlugs, shopSlug]));
+    (shopSlugOrId: string) => {
+      const matched = registeredShops.find(
+        (s) => s.slug === shopSlugOrId || s.shopId === shopSlugOrId,
+      );
+      const targetSlug = matched?.slug || shopSlugOrId;
+      const next = Array.from(new Set([...clientMemberShopSlugs, targetSlug]));
       setClientMemberShopSlugs(next);
       saveClientShopSlugs(membershipKey, next);
-      setActiveShopSlug(shopSlug);
+      setActiveShopSlug(targetSlug);
       try {
-        window.localStorage.setItem('barbershopstyle_active_shop', shopSlug);
+        window.localStorage.setItem('barbershopstyle_active_shop', targetSlug);
       } catch {
         // Ignore storage error
       }
+      if (user) {
+        const shopIds = next
+          .map((slug) => registeredShops.find((s) => s.slug === slug || s.shopId === slug)?.shopId)
+          .filter((id): id is string => Boolean(id));
+        const preferredShopId = matched?.shopId || DEFAULT_SHOP_ID;
+        void saveClientProfile(user.uid, preferredShopId, [...shopIds, preferredShopId]);
+      }
     },
-    [clientMemberShopSlugs, membershipKey],
+    [clientMemberShopSlugs, membershipKey, registeredShops, user],
   );
 
   const handleJoinShopByName = useCallback(
@@ -179,7 +301,10 @@ function MedicareApp() {
       if (!trimmed) return;
       const slug = normalizeShopSlug(trimmed);
       const matched = registeredShops.find(
-        (s) => s.slug === slug || s.shopName.toLowerCase() === trimmed.toLowerCase(),
+        (s) =>
+          s.slug === slug ||
+          s.shopId === trimmed ||
+          s.shopName.toLowerCase() === trimmed.toLowerCase(),
       );
       const targetSlug = matched ? matched.slug : primaryShopSlug;
       handleConfirmShopAdherence(targetSlug);
@@ -191,9 +316,19 @@ function MedicareApp() {
     document.documentElement.lang = lang;
   }, [lang]);
 
+  // Initialize Capacitor native mobile shell & 1-hour reminder tap handler
+  useEffect(() => {
+    void initNativeMobileShell(({ appointmentId }) => {
+      if (appointmentId && !STANDALONE_ADMIN_MODE) {
+        setPendingConfirmAppointmentId(appointmentId);
+        setView('patient');
+      }
+    });
+  }, []);
+
   const localizedServices = useMemo(
-    () => getLocalizedServices(lang, currency, regionalConfig),
-    [lang, currency, regionalConfig],
+    () => getLocalizedServices(lang, currency, regionalConfigForView),
+    [lang, currency, regionalConfigForView],
   );
 
   const [toast, setToast] = useState<ToastMessage | null>(null);
@@ -208,12 +343,17 @@ function MedicareApp() {
 
   const refreshPublicCatalog = useCallback(async () => {
     try {
-      const [settings, profs] = await Promise.all([
-        fetchClinicSettings(),
-        fetchActiveProfessionals(),
+      const [settings, shops, profs] = await Promise.all([
+        fetchClinicSettings().catch(() => null),
+        fetchActiveBarbershops().catch(() => []),
+        fetchActiveProfessionals().catch(() => []),
       ]);
       if (settings) {
         setClinicSettings(settings);
+        setClinicInitialized(true);
+      }
+      if (shops.length > 0) {
+        setBarbershops(shops);
         setClinicInitialized(true);
       }
       if (profs.length > 0) {
@@ -230,6 +370,10 @@ function MedicareApp() {
 
   useEffect(() => {
     const handleRouteChange = () => {
+      const confirmId = getConfirmParamFromLocation();
+      if (confirmId) {
+        setPendingConfirmAppointmentId(confirmId);
+      }
       if (isAdminRouteRequested()) {
         setView('admin');
         return;
@@ -276,7 +420,9 @@ function MedicareApp() {
         const member = await fetchStaffMember(firebaseUser.uid);
         setStaffMember(member);
         if (member && member.active && !isAdminRouteRequested()) {
-          setView((prev) => (prev === 'staff-login' || isOperatorRouteRequested() ? 'staff-dashboard' : prev));
+          setView((prev) =>
+            prev === 'staff-login' || isOperatorRouteRequested() ? 'staff-dashboard' : prev,
+          );
         }
       } catch {
         setStaffMember(null);
@@ -286,6 +432,17 @@ function MedicareApp() {
   }, [refreshPublicCatalog]);
 
   const handleSignInWithGoogle = useCallback(async (): Promise<User | null> => {
+    if (isNativePlatform()) {
+      notify(
+        tr(
+          lang,
+          'En Android APK te recomendamos iniciar sesión con Correo y Contraseña para mayor estabilidad.',
+          'No APK Android, recomendamos entrar com E-mail e Senha para maior estabilidade.',
+        ),
+        'error',
+      );
+      return null;
+    }
     try {
       const result = await signInWithPopup(auth, googleProvider);
       return result.user;
@@ -295,8 +452,8 @@ function MedicareApp() {
         notify(
           tr(
             lang,
-            'No fue posible autenticar con Google. Inténtalo nuevamente.',
-            'Não foi possível autenticar com o Google. Tente novamente.',
+            'No fue posible autenticar con Google. Inténtalo nuevamente o usa Correo y Contraseña.',
+            'Não foi possível autenticar com o Google. Tente novamente ou use E-mail e Senha.',
           ),
           'error',
         );
@@ -358,6 +515,12 @@ function MedicareApp() {
     if (prevRegion !== nextRegion) {
       setManualLang(null);
     }
+    void refreshPublicCatalog();
+  };
+
+  const handleBarbershopsUpdated = (updatedShops: Barbershop[]) => {
+    setBarbershops(updatedShops);
+    void refreshPublicCatalog();
   };
 
   const isMasterAdmin = Boolean(
@@ -393,7 +556,8 @@ function MedicareApp() {
             authReady={authReady}
             standaloneAdminMode={STANDALONE_ADMIN_MODE}
             clinicSettings={clinicSettings}
-            regionalConfig={regionalConfig}
+            barbershops={barbershops}
+            regionalConfig={legacyRegionalConfig}
             detectedRegion={detectedRegion}
             region={effectiveRegion}
             lang={lang}
@@ -401,6 +565,7 @@ function MedicareApp() {
             onSignInGoogle={handleSignInWithGoogle}
             onSignOut={handleSignOut}
             onSettingsUpdated={handleSettingsUpdated}
+            onBarbershopsUpdated={handleBarbershopsUpdated}
             onProfessionalsUpdated={(updated) => setProfessionals(updated)}
             onExitAdmin={handleReturnToPatient}
             onNotify={notify}
@@ -413,16 +578,23 @@ function MedicareApp() {
           user={user}
           authReady={authReady}
           canOpenDoctorArea={canOpenDoctorArea}
-          clinicSettings={clinicSettings}
+          clinicSettings={activeShopClinicSettings}
           registeredShops={registeredShops}
           activeShop={activeShop}
           clientMemberShopSlugs={clientMemberShopSlugs}
-          pixKey={activeShop.pixKey || regionalConfig.pixKey}
+          pixKey={activeShop.pixKey || activeRegionalConfig.pixKey}
           professionals={activeShop.barbers.length > 0 ? activeShop.barbers : professionals}
           services={localizedServices}
           lang={lang}
           region={effectiveRegion}
           currency={currency}
+          pendingConfirmAppointmentId={pendingConfirmAppointmentId}
+          onClearPendingConfirm={() => {
+            setPendingConfirmAppointmentId(null);
+            if (window.location.search.includes('confirm=')) {
+              window.history.replaceState(null, '', window.location.pathname + window.location.hash);
+            }
+          }}
           onChangeLang={setManualLang}
           onConfirmShopAdherence={handleConfirmShopAdherence}
           onJoinShopByName={handleJoinShopByName}
@@ -436,7 +608,8 @@ function MedicareApp() {
       {!STANDALONE_ADMIN_MODE && view === 'staff-login' && (
         <ProfessionalLogin
           user={user}
-          clinicSettings={clinicSettings}
+          clinicSettings={activeShopClinicSettings}
+          registeredShops={registeredShops}
           clinicInitialized={clinicInitialized}
           lang={lang}
           onChangeLang={setManualLang}
@@ -455,15 +628,18 @@ function MedicareApp() {
             user={user}
             staffMember={staffMember}
             isAdmin={isAdmin}
-            clinicSettings={clinicSettings}
+            isMasterAdmin={isMasterAdmin}
+            activeShop={staffShop}
+            clinicSettings={staffClinicSettings}
             services={localizedServices}
-            regionalConfig={regionalConfig}
+            regionalConfig={staffRegionalConfig}
             detectedRegion={detectedRegion}
             region={effectiveRegion}
             currency={currency}
             lang={lang}
             onChangeLang={setManualLang}
             onSettingsUpdated={handleSettingsUpdated}
+            onBarbershopSaved={() => void refreshPublicCatalog()}
             onProfessionalsUpdated={(updated) => setProfessionals(updated)}
             onBackToPatient={handleReturnToPatient}
             onSignOut={handleSignOut}
@@ -500,7 +676,7 @@ function MedicareApp() {
 export default function App() {
   return (
     <ErrorBoundary>
-      <MedicareApp />
+      <BarbershopstyleApp />
     </ErrorBoundary>
   );
 }

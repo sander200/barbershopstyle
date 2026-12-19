@@ -22,11 +22,50 @@ export interface RegionalShopConfig {
   pixKey: string;
 }
 
+export interface Barbershop {
+  shopId: string;
+  name: string;
+  slug: string;
+  tagline: string;
+  address: string;
+  city: string;
+  openingHours: string;
+  receptionWhatsapp: string;
+  whatsappDefaultMessage: string;
+  paymentInstructions: string;
+  pixKey: string;
+  regionMode: RegionSettingMode;
+  pricesBRL: Record<string, number>;
+  pricesUSD: Record<string, number>;
+  active: boolean;
+  createdAt?: Timestamp;
+  updatedAt?: Timestamp;
+}
+
 export interface BarbershopProfile {
+  shopId: string;
   shopName: string;
   slug: string;
+  tagline: string;
+  address: string;
+  city: string;
+  openingHours: string;
+  receptionWhatsapp: string;
+  whatsappDefaultMessage: string;
+  paymentInstructions: string;
   pixKey: string;
+  regionMode: RegionSettingMode;
+  pricesBRL: Record<string, number>;
+  pricesUSD: Record<string, number>;
+  active: boolean;
   barbers: Professional[];
+}
+
+export interface ClientProfile {
+  uid: string;
+  preferredShopId: string;
+  adheredShopIds: string[];
+  updatedAt?: Timestamp;
 }
 
 export const DEPOSIT_PERCENTAGE = 0.15;
@@ -53,6 +92,7 @@ export interface ServicePaymentBreakdown {
   paymentReference: string;
   paymentMethod: string;
   shopName: string;
+  shopId: string;
 }
 
 export const LIMITS = {
@@ -111,6 +151,7 @@ export interface ClinicSettings {
 
 export interface Professional {
   id: string;
+  shopId?: string;
   name: string;
   specialty: string;
   /** Barber chair / license code (e.g. SILLA-01) */
@@ -133,6 +174,7 @@ export interface AccessKeyRecord {
   role: StaffRole;
   tokenPurpose?: TokenPurpose;
   professionalId: string;
+  shopId?: string;
   active: boolean;
   singleUse?: boolean;
   expiresAt?: Timestamp;
@@ -148,6 +190,7 @@ export interface StaffMember {
   displayName: string;
   role: StaffRole;
   professionalId: string;
+  shopId?: string;
   accessKeyHash: string;
   active: boolean;
   createdAt?: Timestamp;
@@ -156,6 +199,7 @@ export interface StaffMember {
 
 export interface BookedSlot {
   id: string;
+  shopId?: string;
   professionalId: string;
   date: string;
   time: string;
@@ -186,6 +230,7 @@ export interface TriageData {
 
 export interface Appointment {
   id: string;
+  shopId?: string;
   protocol: string;
   patientUid: string;
   patientName: string;
@@ -224,6 +269,8 @@ export interface TokenRequest {
   requesterEmail: string;
   purpose: TokenPurpose;
   note: string;
+  shopId?: string;
+  shopName?: string;
   targetAdminEmail: string;
   status: TokenRequestStatus;
   emailDelivered: boolean;

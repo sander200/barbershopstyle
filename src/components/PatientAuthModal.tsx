@@ -21,6 +21,8 @@ import {
 } from '../services/clinicService';
 import { generateSecurePassword } from '../utils/crypto';
 import { tr, type AppLanguage } from '../utils/i18n';
+import { shouldPrioritizeEmailPasswordAuth } from '../utils/platform';
+import { useEscapeKey } from '../hooks/useEscapeKey';
 import { BarbershopLogo } from './MedicareLogo';
 
 import type { BarbershopProfile } from '../types/clinic';
@@ -62,6 +64,8 @@ export function PatientAuthModal({
   const [resetSentTo, setResetSentTo] = useState<string | null>(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const preferEmailPassword = shouldPrioritizeEmailPasswordAuth();
+  useEscapeKey(true, onClose);
 
   const handleCopySecurePassword = async (pwd: string) => {
     try {
@@ -215,7 +219,7 @@ export function PatientAuthModal({
           </button>
         </div>
 
-        <div className="p-6 overflow-y-auto space-y-5">
+        <div className="p-6 safe-bottom overflow-y-auto overscroll-contain space-y-5">
           <div className="grid grid-cols-3 gap-1 p-1 bg-slate-100 rounded-xl">
             {(
               [
@@ -252,7 +256,7 @@ export function PatientAuthModal({
             </div>
           )}
 
-          {mode !== 'reset' && (
+          {mode !== 'reset' && !preferEmailPassword && (
             <>
               <button
                 type="button"
@@ -272,6 +276,16 @@ export function PatientAuthModal({
                 <span className="flex-1 h-px bg-slate-200" />
               </div>
             </>
+          )}
+
+          {mode !== 'reset' && preferEmailPassword && (
+            <div className="p-3 rounded-xl bg-[#EEF3FA] border border-blue-200/70 text-[11px] text-[#132B54] font-medium">
+              {tr(
+                lang,
+                'Modo App Android: usa Correo y Contraseña para acceso directo y estable.',
+                'Modo App Android: use E-mail e Senha para acesso direto e estável.',
+              )}
+            </div>
           )}
 
           {mode === 'reset' && resetSentTo ? (

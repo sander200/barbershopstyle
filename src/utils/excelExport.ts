@@ -15,6 +15,7 @@ import {
   getTodayIso,
 } from './crypto';
 import { getStatusLabel, tr, type AppLanguage } from './i18n';
+import { saveOrShareBinaryFile } from './platform';
 
 const BRAND = {
   obsidian: 'FF132B54',
@@ -915,15 +916,16 @@ export async function exportAppointmentsToExcel(
     });
 
   const buffer = await workbook.xlsx.writeBuffer();
-  const blob = new Blob([buffer], {
-    type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+  const filename = `barbershopstyle-control-${currency.toLowerCase()}-${getTodayIso()}.xlsx`;
+  await saveOrShareBinaryFile({
+    filename,
+    mimeType: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+    data: buffer as ArrayBuffer,
+    shareTitle: tr(
+      lang,
+      'Reporte financiero Barbershopstyle (.xlsx)',
+      'Relatório financeiro Barbershopstyle (.xlsx)',
+    ),
+    shareText: filename,
   });
-  const url = URL.createObjectURL(blob);
-  const link = document.createElement('a');
-  link.href = url;
-  link.download = `barbershopstyle-control-${currency.toLowerCase()}-${getTodayIso()}.xlsx`;
-  document.body.appendChild(link);
-  link.click();
-  document.body.removeChild(link);
-  URL.revokeObjectURL(url);
 }

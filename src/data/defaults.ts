@@ -1,4 +1,6 @@
-import type { BarberService, ClinicSettings, Professional } from '../types/clinic';
+import type { BarberService, Barbershop, ClinicSettings, Professional } from '../types/clinic';
+
+export const DEFAULT_SHOP_ID = 'default';
 
 export const HERO_BARBERSHOP_IMAGE =
   '/src/assets/images/barbershop_hero_studio_1797706712591.jpg';
@@ -97,9 +99,42 @@ const DEFAULT_HALF_HOUR_BARBER_HOURS = [
   '17:30',
 ];
 
+export const DEFAULT_BARBERSHOP: Barbershop = {
+  shopId: DEFAULT_SHOP_ID,
+  name: DEFAULT_CLINIC_SETTINGS.clinicName,
+  slug: 'barbershopstyle',
+  tagline: DEFAULT_CLINIC_SETTINGS.tagline,
+  address: DEFAULT_CLINIC_SETTINGS.address,
+  city: DEFAULT_CLINIC_SETTINGS.city,
+  openingHours: DEFAULT_CLINIC_SETTINGS.openingHours,
+  receptionWhatsapp: DEFAULT_CLINIC_SETTINGS.receptionWhatsapp,
+  whatsappDefaultMessage: DEFAULT_CLINIC_SETTINGS.whatsappDefaultMessage,
+  paymentInstructions: DEFAULT_CLINIC_SETTINGS.telemedicineInstructions,
+  pixKey: 'pix@barbershopstyle.com',
+  regionMode: 'auto',
+  pricesBRL: {
+    svc_corte_clasico: 55,
+    svc_barba_ritual: 40,
+    svc_combo_corte_barba: 85,
+    svc_combo_vip: 120,
+    svc_corte_infantil: 40,
+    svc_cejas_acabado: 25,
+  },
+  pricesUSD: {
+    svc_corte_clasico: 20,
+    svc_barba_ritual: 15,
+    svc_combo_corte_barba: 32,
+    svc_combo_vip: 45,
+    svc_corte_infantil: 14,
+    svc_cejas_acabado: 10,
+  },
+  active: true,
+};
+
 export const DEFAULT_PROFESSIONALS: Professional[] = [
   {
     id: 'prof_mateo_vargas',
+    shopId: DEFAULT_SHOP_ID,
     name: 'Mateo Vargas',
     specialty: 'Master Barber · Fade & Tijera',
     crm: 'SILLA-01',
@@ -112,6 +147,7 @@ export const DEFAULT_PROFESSIONALS: Professional[] = [
   },
   {
     id: 'prof_diego_morales',
+    shopId: DEFAULT_SHOP_ID,
     name: 'Diego Morales',
     specialty: 'Fade Moderno & Texturizado',
     crm: 'SILLA-02',
@@ -124,6 +160,7 @@ export const DEFAULT_PROFESSIONALS: Professional[] = [
   },
   {
     id: 'prof_lucas_herrera',
+    shopId: DEFAULT_SHOP_ID,
     name: 'Lucas Herrera',
     specialty: 'Barba Clásica & Ritual Navaja',
     crm: 'SILLA-03',

@@ -6,6 +6,7 @@ interface AvatarImageProps {
   alt: string;
   fallbackLabel?: string;
   variant?: 'avatar' | 'hero';
+  priority?: boolean;
   className?: string;
 }
 
@@ -21,6 +22,7 @@ export function AvatarImage({
   alt,
   fallbackLabel = 'Barbershopstyle',
   variant = 'avatar',
+  priority = false,
   className = '',
 }: AvatarImageProps) {
   const [failed, setFailed] = useState(false);
@@ -33,7 +35,7 @@ export function AvatarImage({
           role="img"
           aria-label={alt}
         >
-          <Scissors className="w-10 h-10 text-[#C82333] mb-3" />
+          <Scissors className="w-10 h-10 text-[#C82333] mb-3" aria-hidden="true" />
           <p className="text-sm font-medium text-[#132B54]">{fallbackLabel}</p>
         </div>
       );
@@ -54,6 +56,9 @@ export function AvatarImage({
     <img
       src={src}
       alt={alt}
+      loading={priority || variant === 'hero' ? 'eager' : 'lazy'}
+      decoding="async"
+      fetchPriority={priority || variant === 'hero' ? 'high' : undefined}
       referrerPolicy="no-referrer"
       onError={() => setFailed(true)}
       className={className}

@@ -1,0 +1,25 @@
+services:
+  - type: web
+    name: barbershopstyle
+    runtime: node
+    plan: free
+    buildCommand: npm install --no-audit --no-fund && npm run build:client
+    startCommand: NODE_ENV=production npm start
+    healthCheckPath: /api/health
+    envVars:
+      - key: NODE_ENV
+        value: production
+      - key: VITE_ADMIN_APP
+        value: "false"
+      - key: VITE_DEMO_MODE
+        value: "false"
+      - key: ADMIN_TOKEN_EMAIL
+        value: beisander2@gmail.com
+      - key: RESEND_API_KEY
+        sync: false
+      - key: RESEND_FROM
+        sync: false
+      - key: SMTP_USER
+        sync: false
+      - key: SMTP_PASS
+        sync: false

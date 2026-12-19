@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import type { User } from 'firebase/auth';
 import {
   AlertTriangle,
@@ -15,7 +15,6 @@ import {
   LayoutDashboard,
   LogOut,
   Mail,
-  Menu,
   MessageCircle,
   Plus,
   Printer,
@@ -27,14 +26,13 @@ import {
   Settings,
   ShieldCheck,
   Store,
-  Trash2,
   TrendingUp,
-  UserPlus,
   Users,
   Wallet,
   X,
 } from 'lucide-react';
 import { STYLE_NOTE_PRESETS } from '../data/clinicalTemplates';
+import { DEFAULT_SHOP_ID } from '../data/defaults';
 import {
   cancelAppointmentAtomic,
   confirmAppointmentDeposit,
@@ -43,6 +41,7 @@ import {
   fetchAllProfessionals,
   markAppointmentNoShowAtomic,
   markAppointmentReminderSent,
+  saveBarbershop,
   saveClinicSettings,
   seedSampleClinicAppointments,
   sendAppointmentReminderEmail,
@@ -60,6 +59,7 @@ import {
   type Appointment,
   type AppointmentStatus,
   type BarberService,
+  type BarbershopProfile,
   type BookedSlot,
   type ClinicSettings,
   type CurrencyCode,
@@ -101,32 +101,36 @@ import {
   type AppLanguage,
 } from '../utils/i18n';
 import {
+  isEligibleForAutomated1hReminder,
+  isEligibleForAutomaticEmailDispatch,
+} from '../utils/reminders';
+import {
   BlockScheduleModal,
   ManualAppointmentModal,
   RescheduleAppointmentModal,
   type ManualAppointmentPrefill,
 } from './AgendaActionModals';
-import { AvatarImage } from './AvatarImage';
 import { ClinicalDocumentModal, type DocumentTemplateType } from './ClinicalDocumentModal';
+import { AutoReminders1hBanner } from './dashboard/AutoReminders1hBanner';
+import { BarbersManagerTab } from './dashboard/BarbersManagerTab';
+import {
+  DashboardMobileShell,
+  type DashboardTab,
+} from './dashboard/DashboardMobileShell';
 import { BarbershopLogo } from './MedicareLogo';
 import { PatientDirectoryTab } from './PatientDirectoryTab';
 import { RevenueControlTab } from './RevenueControlTab';
 
 const IS_DEMO_MODE = import.meta.env.VITE_DEMO_MODE === 'true';
 
-type DashboardTab =
-  | 'dashboard'
-  | 'agenda'
-  | 'finanzas'
-  | 'barberos'
-  | 'pacientes'
-  | 'configuracoes';
 type AgendaStatusFilter = 'all' | 'pending' | 'confirmed' | 'completed' | 'cancelled';
 
 interface ProfessionalDashboardProps {
   user: User;
   staffMember: StaffMember;
   isAdmin: boolean;
+  isMasterAdmin?: boolean;
+  activeShop: BarbershopProfile;
   clinicSettings: ClinicSettings;
   services: BarberService[];
   regionalConfig: RegionalShopConfig;
@@ -136,6 +140,7 @@ interface ProfessionalDashboardProps {
   lang: AppLanguage;
   onChangeLang: (lang: AppLanguage) => void;
   onSettingsUpdated: (settings: ClinicSettings) => void;
+  onBarbershopSaved?: () => void;
   onProfessionalsUpdated: (professionals: Professional[]) => void;
   onBackToPatient: () => void;
   onSignOut: () => Promise<void>;
@@ -152,6 +157,8 @@ export function ProfessionalDashboard({
   user,
   staffMember,
   isAdmin,
+  isMasterAdmin = false,
+  activeShop,
   clinicSettings,
   services,
   regionalConfig,
@@ -161,11 +168,17 @@ export function ProfessionalDashboard({
   lang,
   onChangeLang,
   onSettingsUpdated,
+  onBarbershopSaved,
   onProfessionalsUpdated,
   onBackToPatient,
   onSignOut,
   onNotify,
 }: ProfessionalDashboardProps) {
+  // Strict tenant isolation: non-master barbers/operators ONLY query their own shopId
+  const assignedShopId = staffMember.shopId || activeShop.shopId || DEFAULT_SHOP_ID;
+  const shopScopeId = isMasterAdmin ? '*' : assignedShopId;
+  const autoReminderAttemptedRef = useRef<Set<string>>(new Set());
+  const [reminderTick, setReminderTick] = useState(0);
   const [activeTab, setActiveTab] = useState<DashboardTab>('dashboard');
   const [appointments, setAppointments] = useState<Appointment[]>([]);
   const [loadingAppointments, setLoadingAppointments] = useState(true);
@@ -253,13 +266,14 @@ export function ProfessionalDashboard({
       () => {
         setLoadingAppointments(false);
       },
+      shopScopeId,
     );
     return unsub;
-  }, []);
+  }, [shopScopeId]);
 
   const loadManagementData = async () => {
     try {
-      const profs = await fetchAllProfessionals();
+      const profs = await fetchAllProfessionals(shopScopeId);
       setAllProfessionals(profs);
       onProfessionalsUpdated(profs.filter((p) => p.active));
     } catch {
@@ -276,7 +290,7 @@ export function ProfessionalDashboard({
 
   useEffect(() => {
     void loadManagementData();
-  }, []);
+  }, [shopScopeId]);
 
   // Strict UI guard: non-admins cannot open Barber Manager
   useEffect(() => {
@@ -289,9 +303,38 @@ export function ProfessionalDashboard({
     const unsub = subscribeBlockedSlots(
       (slots) => setBlockedSlots(slots),
       () => setBlockedSlots([]),
+      shopScopeId,
     );
     return unsub;
+  }, [shopScopeId]);
+
+  // Automated 1-hour reminder monitor (60s ticker + automatic email dispatch with dedup)
+  useEffect(() => {
+    const timer = window.setInterval(() => {
+      setReminderTick((prev) => prev + 1);
+    }, 60_000);
+    return () => window.clearInterval(timer);
   }, []);
+
+  const reminders1hPending = useMemo(() => {
+    void reminderTick;
+    return appointments.filter((a) => isEligibleForAutomated1hReminder(a));
+  }, [appointments, reminderTick]);
+
+  useEffect(() => {
+    for (const appt of appointments) {
+      if (!isEligibleForAutomaticEmailDispatch(appt)) continue;
+      if (autoReminderAttemptedRef.current.has(appt.id)) continue;
+      autoReminderAttemptedRef.current.add(appt.id);
+      void sendAppointmentReminderEmail({
+        appointment: appt,
+        shopName: activeShop.shopName || clinicSettings.clinicName,
+        dateLabel: formatDatePtBr(appt.date),
+        lang,
+        fallbackCurrency: currency,
+      });
+    }
+  }, [appointments, activeShop.shopName, clinicSettings.clinicName, lang, currency, reminderTick]);
 
   // Multi-barbershop tenant separation
   const registeredShops = useMemo(
@@ -696,6 +739,7 @@ export function ProfessionalDashboard({
           `Barbeiro especialista em ${newProfSpecialty.trim()}.`,
         );
       const created = await createProfessional({
+        shopId: assignedShopId,
         name: newProfName.trim(),
         specialty: newProfSpecialty.trim(),
         crm:
@@ -848,8 +892,28 @@ export function ProfessionalDashboard({
         ...settingsForm,
         zoomMeetingUrl: encodedRegional,
       };
-      await saveClinicSettings(payload);
+      await saveBarbershop({
+        shopId: assignedShopId,
+        name: settingsForm.clinicName,
+        slug: activeShop.slug,
+        tagline: settingsForm.tagline,
+        address: settingsForm.address,
+        city: settingsForm.city,
+        openingHours: settingsForm.openingHours,
+        receptionWhatsapp: settingsForm.receptionWhatsapp,
+        whatsappDefaultMessage: settingsForm.whatsappDefaultMessage,
+        paymentInstructions: settingsForm.telemedicineInstructions,
+        pixKey: regionalDraft.pixKey,
+        regionMode: regionalDraft.mode,
+        pricesBRL: regionalDraft.pricesBRL,
+        pricesUSD: regionalDraft.pricesUSD,
+        active: true,
+      });
+      if (assignedShopId === DEFAULT_SHOP_ID) {
+        await saveClinicSettings(payload).catch(() => null);
+      }
       onSettingsUpdated(payload);
+      onBarbershopSaved?.();
       onNotify(
         tr(
           lang,
@@ -1009,7 +1073,10 @@ export function ProfessionalDashboard({
   );
 
   return (
-    <div className="min-h-screen bg-[#F6F8FC] text-[#0F1D3A] flex flex-col lg:flex-row pb-20 lg:pb-0">
+    <div className="min-h-[100dvh] bg-[#F6F8FC] text-[#0F1D3A] flex flex-col lg:flex-row pb-safe-nav lg:pb-0">
+      <a href="#dashboard-main" className="skip-link">
+        {tr(lang, 'Saltar al panel principal', 'Pular para o painel principal')}
+      </a>
       {/* Desktop Official Barber Navy Sidebar */}
       <aside className="hidden lg:flex w-64 bg-[#132B54] text-white flex-col shrink-0 border-r border-[#0E2144]">
         <div className="h-[3px] w-full barber-pole-stripe shrink-0" aria-hidden="true" />
@@ -1106,7 +1173,7 @@ export function ProfessionalDashboard({
       {/* Main Column */}
       <div className="flex-1 min-w-0 flex flex-col">
         {/* Top Bar with Barber-Pole Hairline */}
-        <header className="sticky top-0 z-30 bg-white/95 backdrop-blur-md border-b border-slate-200/90 shrink-0">
+        <header className="sticky top-0 z-30 bg-white/95 backdrop-blur-md border-b border-slate-200/90 shrink-0 safe-top">
           <div className="h-[3px] w-full barber-pole-stripe lg:hidden" aria-hidden="true" />
           <div className="h-14 lg:h-16 px-4 sm:px-6 flex items-center justify-between gap-3 sm:gap-4">
             <div className="flex items-center gap-3 min-w-0">
@@ -1259,10 +1326,20 @@ export function ProfessionalDashboard({
         </header>
 
         {/* Main Viewport */}
-        <main className="flex-1 p-4 sm:p-6 max-w-[1440px] w-full mx-auto space-y-5">
+        <main id="dashboard-main" className="flex-1 p-4 sm:p-6 max-w-[1440px] w-full mx-auto space-y-5">
           {/* ==================== TAB 1: DASHBOARD ==================== */}
           {activeTab === 'dashboard' && (
             <div key="dash-overview" className="space-y-5 tab-panel-enter">
+              <AutoReminders1hBanner
+                appointments={reminders1hPending}
+                shopName={activeShopLabel}
+                pixKey={activeShopPixKey}
+                region={region}
+                currency={currency}
+                lang={lang}
+                onMarkWhatsappSent={(apptId) => void markAppointmentReminderSent(apptId).catch(() => null)}
+                onSendEmailNow={(appt) => void handleSendEmailReminder(appt)}
+              />
               {/* Official Barber Navy Hero Banner */}
               <section className="rounded-2xl bg-gradient-to-r from-[#0E2144] via-[#132B54] to-[#1D3E78] text-white p-5 sm:p-7 flex flex-col md:flex-row md:items-center justify-between gap-5 border border-[#0E2144]">
                 <div className="space-y-1.5">
@@ -2546,228 +2623,33 @@ export function ProfessionalDashboard({
 
           {/* ==================== TAB 4: GESTIÓN DE BARBEROS Y BARBERÍAS ==================== */}
           {activeTab === 'barberos' && isAdmin && (
-            <div key="dash-barberos" className="space-y-5 tab-panel-enter">
-              <div className="bg-white border border-slate-200/90 rounded-2xl p-5 sm:p-6 space-y-5">
-                <div className="flex flex-wrap items-start justify-between gap-3">
-                  <div>
-                    <h2 className="text-base font-bold text-[#0F1D3A] inline-flex items-center gap-2">
-                      <Scissors className="w-4 h-4 text-[#C82333]" />
-                      {tr(
-                        lang,
-                        'Gestión de Barberos y Separación por Barbería',
-                        'Gestão de Barbeiros e Separação por Barbearia',
-                      )}
-                    </h2>
-                    <p className="text-xs text-slate-500 mt-1 max-w-2xl">
-                      {tr(
-                        lang,
-                        'Si una barbería tiene solo 1 barbero activo, el cliente agenda directo sin selector de barbero. Al agregar 2 o más barberos en la misma barbería, aparece automáticamente la opción de elegir barbero con disponibilidad en tiempo real.',
-                        'Se uma barbearia tiver apenas 1 barbeiro ativo, o cliente agenda direto sem seletor. Ao adicionar 2 ou mais barbeiros na mesma barbearia, surge automaticamente a escolha de barbeiro com disponibilidade em tempo real.',
-                      )}
-                    </p>
-                  </div>
-                  <span className="text-xs font-mono font-bold text-[#132B54] bg-[#EEF3FA] px-3 py-1.5 rounded-xl">
-                    {registeredShops.length}{' '}
-                    {tr(lang, 'barbería(s)', 'barbearia(s)')} ·{' '}
-                    {allProfessionals.filter((p) => p.active).length}{' '}
-                    {tr(lang, 'barbero(s) activo(s)', 'barbeiro(s) ativo(s)')}
-                  </span>
-                </div>
-
-                <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
-                  {/* Barbers Directory */}
-                  <div className="lg:col-span-7 divide-y divide-slate-100 border border-slate-200 rounded-2xl overflow-hidden">
-                    {allProfessionals.map((prof) => {
-                      const meta = parseProfessionalShopMeta(
-                        prof,
-                        clinicSettings.clinicName,
-                        regionalConfig.pixKey,
-                      );
-                      return (
-                        <div
-                          key={prof.id}
-                          className="p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3 bg-white hover:bg-slate-50/70"
-                        >
-                          <div className="flex items-center gap-3 min-w-0">
-                            <AvatarImage
-                              src={prof.avatarUrl}
-                              alt={prof.name}
-                              fallbackLabel={prof.name}
-                              className="w-11 h-11 rounded-xl object-cover shrink-0"
-                            />
-                            <div className="min-w-0">
-                              <p className="text-sm font-bold text-[#0F1D3A] truncate">
-                                {prof.name}
-                              </p>
-                              <p className="text-xs text-slate-600 truncate">
-                                {prof.specialty} · <span className="font-mono">{prof.crm}</span>
-                              </p>
-                              <p className="text-[11px] text-slate-500 truncate mt-0.5">
-                                <strong className="text-[#132B54]">{meta.shopName}</strong> · PIX:{' '}
-                                <span className="font-mono">{meta.pixKey}</span>
-                              </p>
-                            </div>
-                          </div>
-                          <div className="flex items-center gap-2 shrink-0">
-                            <button
-                              type="button"
-                              onClick={() => void handleToggleProf(prof)}
-                              className={`min-h-[36px] px-3 rounded-xl text-xs font-semibold cursor-pointer ${
-                                prof.active
-                                  ? 'bg-emerald-50 text-emerald-800 hover:bg-red-50 hover:text-red-700'
-                                  : 'bg-slate-100 text-slate-600 hover:bg-emerald-50 hover:text-emerald-800'
-                              }`}
-                            >
-                              {prof.active
-                                ? tr(lang, 'Activo', 'Ativo')
-                                : tr(lang, 'Inactivo', 'Inativo')}
-                            </button>
-                            <button
-                              type="button"
-                              disabled={deletingProfId === prof.id || allProfessionals.length <= 1}
-                              onClick={() => void handleDeleteProf(prof)}
-                              aria-label={tr(lang, 'Eliminar barbero', 'Remover barbeiro')}
-                              className="min-h-[36px] min-w-[36px] inline-flex items-center justify-center rounded-xl text-slate-400 hover:text-red-600 hover:bg-red-50 disabled:opacity-40 cursor-pointer"
-                            >
-                              <Trash2 className="w-4 h-4" />
-                            </button>
-                          </div>
-                        </div>
-                      );
-                    })}
-                  </div>
-
-                  {/* Add New Barber Form with Shop Name + PIX */}
-                  <form
-                    onSubmit={handleCreateProfessional}
-                    className="lg:col-span-5 space-y-3.5 p-5 rounded-2xl bg-[#F6F8FC] border border-slate-200/90"
-                  >
-                    <h3 className="text-sm font-bold text-[#0F1D3A] inline-flex items-center gap-2">
-                      <UserPlus className="w-4 h-4 text-[#C82333]" />
-                      {tr(lang, 'Registrar nuevo barbero', 'Cadastrar novo barbeiro')}
-                    </h3>
-
-                    <div>
-                      <label className="block text-[11px] font-semibold text-slate-700 mb-1">
-                        {tr(lang, 'Nombre de la Barbería *', 'Nome da Barbearia *')}
-                      </label>
-                      <input
-                        type="text"
-                        required
-                        list="registered-barbershops-list"
-                        maxLength={LIMITS.clinicName}
-                        value={newProfShopName}
-                        onChange={(e) => setNewProfShopName(e.target.value)}
-                        placeholder={clinicSettings.clinicName}
-                        className="w-full min-h-[42px] px-3 text-sm bg-white border border-slate-300 rounded-xl"
-                      />
-                      <datalist id="registered-barbershops-list">
-                        {registeredShops.map((shop) => (
-                          <option key={shop.slug} value={shop.shopName} />
-                        ))}
-                      </datalist>
-                    </div>
-
-                    <div>
-                      <label className="block text-[11px] font-semibold text-slate-700 mb-1">
-                        {tr(lang, 'Clave PIX para pago del 15%', 'Chave PIX para pagamento dos 15%')}
-                      </label>
-                      <input
-                        type="text"
-                        maxLength={80}
-                        value={newProfPixKey}
-                        onChange={(e) => setNewProfPixKey(e.target.value)}
-                        placeholder={regionalConfig.pixKey}
-                        className="w-full min-h-[42px] px-3 text-xs font-mono bg-white border border-slate-300 rounded-xl"
-                      />
-                    </div>
-
-                    <div>
-                      <label className="block text-[11px] font-semibold text-slate-700 mb-1">
-                        {tr(lang, 'Nombre del barbero *', 'Nome do barbeiro *')}
-                      </label>
-                      <input
-                        type="text"
-                        required
-                        maxLength={LIMITS.personName}
-                        value={newProfName}
-                        onChange={(e) => setNewProfName(e.target.value)}
-                        placeholder={tr(lang, 'Ej.: Carlos Mendoza', 'Ex.: Lucas Ferreira')}
-                        className="w-full min-h-[42px] px-3 text-sm bg-white border border-slate-300 rounded-xl"
-                      />
-                    </div>
-
-                    <div className="grid grid-cols-2 gap-2.5">
-                      <div>
-                        <label className="block text-[11px] font-semibold text-slate-700 mb-1">
-                          {tr(lang, 'Especialidad *', 'Especialidade *')}
-                        </label>
-                        <input
-                          type="text"
-                          required
-                          maxLength={LIMITS.specialty}
-                          value={newProfSpecialty}
-                          onChange={(e) => setNewProfSpecialty(e.target.value)}
-                          placeholder={tr(lang, 'Fade, Barba', 'Degradê, Barba')}
-                          className="w-full min-h-[42px] px-3 text-xs bg-white border border-slate-300 rounded-xl"
-                        />
-                      </div>
-                      <div>
-                        <label className="block text-[11px] font-semibold text-slate-700 mb-1">
-                          {tr(lang, 'Silla / Estación', 'Cadeira / Estação')}
-                        </label>
-                        <input
-                          type="text"
-                          maxLength={LIMITS.crm}
-                          value={newProfCrm}
-                          onChange={(e) => setNewProfCrm(e.target.value)}
-                          placeholder={lang === 'pt-BR' ? 'CADEIRA-02' : 'SILLA-02'}
-                          className="w-full min-h-[42px] px-3 text-xs font-mono bg-white border border-slate-300 rounded-xl"
-                        />
-                      </div>
-                    </div>
-
-                    <input
-                      type="text"
-                      maxLength={LIMITS.bio}
-                      value={newProfBio}
-                      onChange={(e) => setNewProfBio(e.target.value)}
-                      placeholder={tr(
-                        lang,
-                        'Breve descripción del barbero (opcional)',
-                        'Breve descrição do barbeiro (opcional)',
-                      )}
-                      className="w-full min-h-[42px] px-3 text-xs bg-white border border-slate-300 rounded-xl"
-                    />
-
-                    <div className="flex items-center justify-between gap-3">
-                      <label className="text-xs text-slate-600">
-                        {tr(lang, 'Intervalo base (min):', 'Intervalo base (min):')}
-                      </label>
-                      <input
-                        type="number"
-                        min={15}
-                        max={120}
-                        value={newProfDuration}
-                        onChange={(e) => setNewProfDuration(Number(e.target.value))}
-                        className="w-24 min-h-[40px] px-3 text-sm font-mono bg-white border border-slate-300 rounded-xl"
-                      />
-                    </div>
-
-                    <button
-                      type="submit"
-                      disabled={creatingProf}
-                      className="w-full min-h-[44px] rounded-xl bg-[#132B54] hover:bg-[#1B3B73] disabled:opacity-50 text-white text-xs font-bold inline-flex items-center justify-center gap-1.5 cursor-pointer"
-                    >
-                      <Plus className="w-4 h-4 text-[#FF6B78]" />
-                      {creatingProf
-                        ? tr(lang, 'Registrando...', 'Cadastrando...')
-                        : tr(lang, 'Agregar barbero', 'Adicionar barbeiro')}
-                    </button>
-                  </form>
-                </div>
-              </div>
-            </div>
+            <BarbersManagerTab
+              allProfessionals={allProfessionals}
+              registeredShops={registeredShops}
+              activeShop={activeShop}
+              clinicSettings={clinicSettings}
+              regionalConfig={regionalConfig}
+              lang={lang}
+              newProfShopName={newProfShopName}
+              newProfPixKey={newProfPixKey}
+              newProfName={newProfName}
+              newProfSpecialty={newProfSpecialty}
+              newProfCrm={newProfCrm}
+              newProfBio={newProfBio}
+              newProfDuration={newProfDuration}
+              creatingProf={creatingProf}
+              deletingProfId={deletingProfId}
+              onChangeShopName={setNewProfShopName}
+              onChangePixKey={setNewProfPixKey}
+              onChangeName={setNewProfName}
+              onChangeSpecialty={setNewProfSpecialty}
+              onChangeCrm={setNewProfCrm}
+              onChangeBio={setNewProfBio}
+              onChangeDuration={setNewProfDuration}
+              onSubmitCreate={handleCreateProfessional}
+              onToggleProf={(prof) => void handleToggleProf(prof)}
+              onDeleteProf={(prof) => void handleDeleteProf(prof)}
+            />
           )}
 
           {/* ==================== TAB 5: DIRECTORIO DE CLIENTES ==================== */}
@@ -3195,270 +3077,31 @@ export function ProfessionalDashboard({
         </main>
       </div>
 
-      {/* Mobile Bottom Navigation Bar */}
-      <nav
-        aria-label={tr(lang, 'Menú inferior de barbería', 'Menu inferior da barbearia')}
-        className="lg:hidden fixed bottom-0 left-0 right-0 z-40 bg-[#132B54] text-blue-100 border-t border-white/15"
-      >
-        <div className="grid grid-cols-5 h-16 px-1">
-          {(
-            [
-              {
-                id: 'dashboard' as const,
-                shortLabel: tr(lang, 'Inicio', 'Início'),
-                icon: LayoutDashboard,
-              },
-              { id: 'agenda' as const, shortLabel: 'Agenda', icon: CalendarDays },
-              {
-                id: 'finanzas' as const,
-                shortLabel: tr(lang, 'Ingresos', 'Finanças'),
-                icon: TrendingUp,
-              },
-              { id: 'configuracoes' as const, shortLabel: 'Config', icon: Settings },
-            ]
-          ).map((item) => {
-            const Icon = item.icon;
-            const active = activeTab === item.id;
-            return (
-              <button
-                key={item.id}
-                type="button"
-                onClick={() => {
-                  setShowMobileMoreMenu(false);
-                  setActiveTab(item.id);
-                }}
-                className={`relative min-h-[48px] my-1.5 rounded-xl flex flex-col items-center justify-center gap-1 transition-all duration-150 cursor-pointer ${
-                  active ? 'bg-white/12 text-white' : 'text-blue-200/75 hover:text-white'
-                }`}
-              >
-                {active && (
-                  <span
-                    className="absolute top-0 left-1/2 -translate-x-1/2 w-6 h-[3px] rounded-full bg-[#C82333]"
-                    aria-hidden="true"
-                  />
-                )}
-                <Icon className={`w-5 h-5 ${active ? 'text-[#FF6B78]' : ''}`} />
-                <span className="text-[10px] font-semibold tracking-tight leading-none">
-                  {item.shortLabel}
-                </span>
-              </button>
-            );
-          })}
-
-          <button
-            type="button"
-            onClick={() => setShowMobileMoreMenu((prev) => !prev)}
-            className={`min-h-[48px] my-1.5 rounded-xl flex flex-col items-center justify-center gap-1 transition-all duration-150 cursor-pointer ${
-              showMobileMoreMenu ? 'bg-white/12 text-white' : 'text-blue-200/75 hover:text-white'
-            }`}
-          >
-            <Menu className={`w-5 h-5 ${showMobileMoreMenu ? 'text-[#FF6B78]' : ''}`} />
-            <span className="text-[10px] font-semibold tracking-tight leading-none">
-              {tr(lang, 'Más', 'Mais')}
-            </span>
-          </button>
-        </div>
-      </nav>
-
-      {/* Mobile "Más" Drawer */}
-      {showMobileMoreMenu && (
-        <div
-          role="dialog"
-          aria-modal="true"
-          aria-label={tr(lang, 'Acciones rápidas', 'Ações rápidas')}
-          className="lg:hidden fixed inset-0 z-50 bg-[#0B1730]/60 backdrop-blur-xs flex items-end"
-          onClick={() => setShowMobileMoreMenu(false)}
-        >
-          <div
-            className="w-full bg-white rounded-t-3xl p-5 pb-8 space-y-4"
-            onClick={(e) => e.stopPropagation()}
-          >
-            <div className="w-10 h-1.5 rounded-full bg-slate-200 mx-auto" />
-            <div className="flex items-center justify-between">
-              <h3 className="text-sm font-bold text-[#0F1D3A]">
-                {tr(lang, 'Acciones Rápidas', 'Ações Rápidas')}
-              </h3>
-              <button
-                type="button"
-                onClick={() => setShowMobileMoreMenu(false)}
-                className="p-2 rounded-xl text-slate-500 hover:bg-slate-100 cursor-pointer"
-              >
-                <X className="w-4 h-4" />
-              </button>
-            </div>
-            <div className="grid grid-cols-2 gap-2.5">
-              <button
-                type="button"
-                onClick={() => {
-                  setShowMobileMoreMenu(false);
-                  setManualModalPrefill(null);
-                  setShowManualModal(true);
-                }}
-                className="p-3.5 rounded-2xl bg-red-50 border border-red-200/80 flex items-center gap-2.5 text-left cursor-pointer"
-              >
-                <Plus className="w-5 h-5 text-[#C82333] shrink-0" />
-                <span className="text-xs font-bold text-[#0F1D3A]">
-                  {tr(lang, 'Nueva Reserva', 'Nova Reserva')}
-                </span>
-              </button>
-              <button
-                type="button"
-                onClick={() => {
-                  setShowMobileMoreMenu(false);
-                  setActiveTab('pacientes');
-                }}
-                className="p-3.5 rounded-2xl bg-slate-50 border border-slate-200 flex items-center gap-2.5 text-left cursor-pointer"
-              >
-                <Users className="w-5 h-5 text-[#132B54] shrink-0" />
-                <span className="text-xs font-bold text-[#0F1D3A]">Clientes</span>
-              </button>
-              {isAdmin && (
-                <button
-                  type="button"
-                  onClick={() => {
-                    setShowMobileMoreMenu(false);
-                    setActiveTab('barberos');
-                  }}
-                  className="p-3.5 rounded-2xl bg-[#EEF3FA] border border-[#132B54]/15 flex items-center gap-2.5 text-left cursor-pointer"
-                >
-                  <Scissors className="w-5 h-5 text-[#132B54] shrink-0" />
-                  <span className="text-xs font-bold text-[#0F1D3A]">
-                    {tr(lang, 'Barberos', 'Barbeiros')}
-                  </span>
-                </button>
-              )}
-              <button
-                type="button"
-                onClick={() => {
-                  setShowMobileMoreMenu(false);
-                  setShowBlockModal(true);
-                }}
-                className="p-3.5 rounded-2xl bg-slate-50 border border-slate-200 flex items-center gap-2.5 text-left cursor-pointer"
-              >
-                <Ban className="w-5 h-5 text-[#0F1D3A] shrink-0" />
-                <span className="text-xs font-bold text-[#0F1D3A]">
-                  {tr(lang, 'Bloquear Horas', 'Bloquear Horas')}
-                </span>
-              </button>
-              <button
-                type="button"
-                onClick={() => {
-                  setShowMobileMoreMenu(false);
-                  void handleExportExcel();
-                }}
-                className="p-3.5 rounded-2xl bg-emerald-50 border border-emerald-200 flex items-center gap-2.5 text-left cursor-pointer"
-              >
-                <FileSpreadsheet className="w-5 h-5 text-emerald-700 shrink-0" />
-                <span className="text-xs font-bold text-emerald-950">Exportar Excel</span>
-              </button>
-              <button
-                type="button"
-                onClick={() => {
-                  setShowMobileMoreMenu(false);
-                  onBackToPatient();
-                }}
-                className="p-3.5 rounded-2xl bg-slate-50 border border-slate-200 flex items-center gap-2.5 text-left cursor-pointer"
-              >
-                <Store className="w-5 h-5 text-[#C82333] shrink-0" />
-                <span className="text-xs font-bold text-[#0F1D3A]">Portal Clientes</span>
-              </button>
-            </div>
-          </div>
-        </div>
-      )}
-
-      {/* Alerts Drawer (Pending 15% Payments & Token Requests) */}
-      {showAlertsDrawer && (
-        <div
-          role="dialog"
-          aria-modal="true"
-          aria-label={tr(lang, 'Centro de alertas', 'Central de alertas')}
-          className="fixed inset-0 z-50 bg-[#0B1730]/60 backdrop-blur-xs flex justify-end"
-          onClick={() => setShowAlertsDrawer(false)}
-        >
-          <div
-            className="w-full max-w-md bg-white h-full flex flex-col overflow-hidden shadow-xl"
-            onClick={(e) => e.stopPropagation()}
-          >
-            <div className="px-5 py-4 border-b border-slate-200 flex items-center justify-between">
-              <div>
-                <h3 className="text-sm font-bold text-[#0F1D3A]">
-                  {tr(lang, 'Alertas de Cobro (15%)', 'Alertas de Pagamento (15%)')}
-                </h3>
-                <p className="text-xs text-slate-500">
-                  {tr(
-                    lang,
-                    `${pendingPaymentQueue.length} cita(s) esperando validación de depósito`,
-                    `${pendingPaymentQueue.length} reserva(s) aguardando validação do sinal`,
-                  )}
-                </p>
-              </div>
-              <button
-                type="button"
-                onClick={() => setShowAlertsDrawer(false)}
-                className="p-2 rounded-xl text-slate-500 hover:bg-slate-100 cursor-pointer"
-              >
-                <X className="w-4 h-4" />
-              </button>
-            </div>
-
-            <div className="p-4 space-y-3 overflow-y-auto flex-1">
-              {pendingPaymentQueue.length === 0 ? (
-                <p className="text-xs text-slate-500 text-center py-8">
-                  {tr(
-                    lang,
-                    'Todo al día. No hay depósitos del 15% pendientes.',
-                    'Tudo em dia. Não há sinais de 15% pendentes.',
-                  )}
-                </p>
-              ) : (
-                pendingPaymentQueue.map((appt) => {
-                  const p = extractServicePricing(appt, currency);
-                  return (
-                    <div
-                      key={appt.id}
-                      className="p-3.5 rounded-xl border border-slate-200 space-y-2 text-xs"
-                    >
-                      <div className="flex items-center justify-between">
-                        <strong className="text-[#0F1D3A]">{appt.patientName}</strong>
-                        <span className="font-mono font-bold text-[#C82333]">
-                          {formatCurrency(p.deposit15, p.currency)}
-                        </span>
-                      </div>
-                      <p className="text-slate-600">
-                        {p.serviceName} · {formatDatePtBr(appt.date)} {appt.time}
-                      </p>
-                      <div className="flex gap-2">
-                        <button
-                          type="button"
-                          onClick={() => {
-                            void handleValidateDeposit15(appt);
-                            setShowAlertsDrawer(false);
-                          }}
-                          className="flex-1 min-h-[34px] rounded-lg bg-[#15803D] text-white font-semibold cursor-pointer"
-                        >
-                          Validar 15%
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => {
-                            setSelectedId(appt.id);
-                            setActiveTab('agenda');
-                            setShowAlertsDrawer(false);
-                          }}
-                          className="min-h-[34px] px-3 rounded-lg bg-slate-100 text-[#0F1D3A] font-semibold cursor-pointer"
-                        >
-                          Ver
-                        </button>
-                      </div>
-                    </div>
-                  );
-                })
-              )}
-            </div>
-          </div>
-        </div>
-      )}
+      {/* Mobile Bottom Nav, "Más" Drawer & Alerts Drawer */}
+      <DashboardMobileShell
+        activeTab={activeTab}
+        isAdmin={isAdmin}
+        lang={lang}
+        currency={currency}
+        showMobileMoreMenu={showMobileMoreMenu}
+        showAlertsDrawer={showAlertsDrawer}
+        pendingPaymentQueue={pendingPaymentQueue}
+        onSelectTab={setActiveTab}
+        onToggleMoreMenu={setShowMobileMoreMenu}
+        onToggleAlertsDrawer={setShowAlertsDrawer}
+        onOpenManualBooking={() => {
+          setManualModalPrefill(null);
+          setShowManualModal(true);
+        }}
+        onOpenBlockModal={() => setShowBlockModal(true)}
+        onExportExcel={() => void handleExportExcel()}
+        onBackToPatient={onBackToPatient}
+        onValidateDeposit15={(appt) => void handleValidateDeposit15(appt)}
+        onInspectAppointment={(apptId) => {
+          setSelectedId(apptId);
+          setActiveTab('agenda');
+        }}
+      />
 
       {/* Modals */}
       {showManualModal && (
@@ -3466,6 +3109,7 @@ export function ProfessionalDashboard({
           professionals={scopedProfessionals}
           services={services}
           openingHours={clinicSettings.openingHours}
+          shopId={assignedShopId}
           shopName={activeShopLabel}
           lang={lang}
           region={region}
@@ -3502,6 +3146,7 @@ export function ProfessionalDashboard({
       {showBlockModal && (
         <BlockScheduleModal
           staffUid={user.uid}
+          shopId={assignedShopId}
           professionals={scopedProfessionals}
           blockedSlots={blockedSlots}
           openingHours={clinicSettings.openingHours}

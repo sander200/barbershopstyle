@@ -27,8 +27,10 @@ import { auth, db, handleFirestoreError, OperationType } from '../firebase';
 import {
   BARBER_SERVICES,
   BOOTSTRAP_ADMIN_EMAIL,
+  DEFAULT_BARBERSHOP,
   DEFAULT_CLINIC_SETTINGS,
   DEFAULT_PROFESSIONALS,
+  DEFAULT_SHOP_ID,
 } from '../data/defaults';
 import {
   LIMITS,
@@ -36,10 +38,13 @@ import {
   type Appointment,
   type AppointmentStatus,
   type BarberService,
+  type Barbershop,
   type BookedSlot,
+  type ClientProfile,
   type ClinicSettings,
   type Modality,
   type Professional,
+  type RegionSettingMode,
   type StaffMember,
   type StaffRole,
   type TokenPurpose,
@@ -57,12 +62,266 @@ import {
   getTodayIso,
   makeSlotDocId,
   maskAccessKey,
+  normalizeShopSlug,
   PERSISTED_HALF_HOUR_SLOTS,
   sanitizeText,
   sanitizeTriage,
   sanitizeWhatsappDisplay,
   sha256Hex,
 } from '../utils/crypto';
+import {
+  DEFAULT_PRICES_BRL,
+  DEFAULT_PRICES_USD,
+  encodeRegionalConfig,
+  SERVICE_ORDER_IDS,
+} from '../utils/i18n';
+
+function sanitizePriceTable(
+  raw: Record<string, number> | undefined,
+  fallback: Record<string, number>,
+  maxAllowed: number,
+): Record<string, number> {
+  const clean: Record<string, number> = {};
+  for (const id of SERVICE_ORDER_IDS) {
+    const val = Number(raw?.[id]);
+    clean[id] =
+      Number.isFinite(val) && val > 0 && val <= maxAllowed
+        ? Math.round(val * 100) / 100
+        : fallback[id];
+  }
+  return clean;
+}
+
+export async function fetchActiveBarbershops(): Promise<Barbershop[]> {
+  const path = 'barbershops';
+  try {
+    const q = query(collection(db, path), where('active', '==', true), limit(50));
+    const snap = await getDocs(q);
+    return snap.docs.map((d) => ({
+      ...(d.data() as Barbershop),
+      shopId: d.id,
+    }));
+  } catch (err) {
+    handleFirestoreError(err, OperationType.LIST, path);
+  }
+}
+
+export async function fetchAllBarbershops(): Promise<Barbershop[]> {
+  const path = 'barbershops';
+  try {
+    const q = query(collection(db, path), limit(50));
+    const snap = await getDocs(q);
+    return snap.docs.map((d) => ({
+      ...(d.data() as Barbershop),
+      shopId: d.id,
+    }));
+  } catch (err) {
+    handleFirestoreError(err, OperationType.LIST, path);
+  }
+}
+
+export async function fetchBarbershopById(shopId: string): Promise<Barbershop | null> {
+  const safeId = sanitizeText(shopId || DEFAULT_SHOP_ID, 128);
+  const path = `barbershops/${safeId}`;
+  try {
+    const snap = await getDoc(doc(db, 'barbershops', safeId));
+    if (!snap.exists()) return null;
+    return { ...(snap.data() as Barbershop), shopId: snap.id };
+  } catch (err) {
+    handleFirestoreError(err, OperationType.GET, path);
+  }
+}
+
+export async function createBarbershop(
+  input: Omit<Barbershop, 'shopId' | 'slug' | 'createdAt' | 'updatedAt'> & { shopId?: string },
+): Promise<Barbershop> {
+  const slug = normalizeShopSlug(input.name);
+  const shopId =
+    input.shopId?.trim() ||
+    `shop_${slug.replace(/-/g, '_').slice(0, 32)}_${Date.now().toString(36)}`;
+  const path = `barbershops/${shopId}`;
+  const regionMode: RegionSettingMode =
+    input.regionMode === 'BR' || input.regionMode === 'VE' || input.regionMode === 'auto'
+      ? input.regionMode
+      : 'auto';
+
+  const payload = {
+    shopId,
+    name: sanitizeText(input.name, LIMITS.clinicName),
+    slug: slug.slice(0, 80),
+    tagline: sanitizeText(input.tagline || DEFAULT_BARBERSHOP.tagline, LIMITS.tagline),
+    address: sanitizeText(input.address || DEFAULT_BARBERSHOP.address, LIMITS.address),
+    city: sanitizeText(input.city || DEFAULT_BARBERSHOP.city, LIMITS.city),
+    openingHours: sanitizeText(input.openingHours || DEFAULT_BARBERSHOP.openingHours, LIMITS.openingHours),
+    receptionWhatsapp: sanitizeWhatsappDisplay(
+      input.receptionWhatsapp || DEFAULT_BARBERSHOP.receptionWhatsapp,
+    ),
+    whatsappDefaultMessage: sanitizeText(
+      input.whatsappDefaultMessage || DEFAULT_BARBERSHOP.whatsappDefaultMessage,
+      LIMITS.whatsappMsg,
+    ),
+    paymentInstructions: sanitizeText(
+      input.paymentInstructions || DEFAULT_BARBERSHOP.paymentInstructions,
+      LIMITS.telemedicineInstructions,
+    ),
+    pixKey: sanitizeText(input.pixKey || '', 120),
+    regionMode,
+    pricesBRL: sanitizePriceTable(input.pricesBRL, DEFAULT_PRICES_BRL, 100000),
+    pricesUSD: sanitizePriceTable(input.pricesUSD, DEFAULT_PRICES_USD, 10000),
+    active: input.active !== false,
+    createdAt: serverTimestamp(),
+    updatedAt: serverTimestamp(),
+  };
+
+  try {
+    await setDoc(doc(db, 'barbershops', shopId), payload);
+    return {
+      ...payload,
+      createdAt: undefined,
+      updatedAt: undefined,
+    };
+  } catch (err) {
+    handleFirestoreError(err, OperationType.CREATE, path);
+  }
+}
+
+export async function saveBarbershop(
+  shop: Barbershop,
+  options?: { allowActiveUpdate?: boolean },
+): Promise<void> {
+  const safeId = sanitizeText(shop.shopId || DEFAULT_SHOP_ID, 128);
+  const path = `barbershops/${safeId}`;
+  const regionMode: RegionSettingMode =
+    shop.regionMode === 'BR' || shop.regionMode === 'VE' || shop.regionMode === 'auto'
+      ? shop.regionMode
+      : 'auto';
+
+  const cleanPricesBRL = sanitizePriceTable(shop.pricesBRL, DEFAULT_PRICES_BRL, 100000);
+  const cleanPricesUSD = sanitizePriceTable(shop.pricesUSD, DEFAULT_PRICES_USD, 10000);
+  const cleanName = sanitizeText(shop.name, LIMITS.clinicName);
+  const cleanPix = sanitizeText(shop.pixKey || '', 120);
+
+  const updates: Record<string, unknown> = {
+    name: cleanName,
+    slug: normalizeShopSlug(shop.slug || cleanName).slice(0, 80),
+    tagline: sanitizeText(shop.tagline, LIMITS.tagline),
+    address: sanitizeText(shop.address, LIMITS.address),
+    city: sanitizeText(shop.city, LIMITS.city),
+    openingHours: sanitizeText(shop.openingHours, LIMITS.openingHours),
+    receptionWhatsapp: sanitizeWhatsappDisplay(shop.receptionWhatsapp),
+    whatsappDefaultMessage: sanitizeText(shop.whatsappDefaultMessage, LIMITS.whatsappMsg),
+    paymentInstructions: sanitizeText(shop.paymentInstructions, LIMITS.telemedicineInstructions),
+    pixKey: cleanPix,
+    regionMode,
+    pricesBRL: cleanPricesBRL,
+    pricesUSD: cleanPricesUSD,
+    updatedAt: serverTimestamp(),
+  };
+
+  if (options?.allowActiveUpdate) {
+    updates.active = Boolean(shop.active);
+  }
+
+  try {
+    const ref = doc(db, 'barbershops', safeId);
+    const snap = await getDoc(ref);
+    if (snap.exists()) {
+      await updateDoc(ref, updates);
+    } else {
+      await setDoc(ref, {
+        shopId: safeId,
+        active: true,
+        ...updates,
+        createdAt: serverTimestamp(),
+      });
+    }
+
+    // Keep legacy clinicSettings/default synchronized when updating the default barbershop
+    if (safeId === DEFAULT_SHOP_ID) {
+      await saveClinicSettings({
+        clinicName: cleanName,
+        tagline: String(updates.tagline),
+        address: String(updates.address),
+        city: String(updates.city),
+        openingHours: String(updates.openingHours),
+        receptionWhatsapp: String(updates.receptionWhatsapp),
+        whatsappDefaultMessage: String(updates.whatsappDefaultMessage),
+        telemedicineInstructions: String(updates.paymentInstructions),
+        zoomMeetingUrl: encodeRegionalConfig({
+          mode: regionMode,
+          pricesBRL: cleanPricesBRL,
+          pricesUSD: cleanPricesUSD,
+          pixKey: cleanPix,
+        }),
+      }).catch(() => null);
+    }
+  } catch (err) {
+    handleFirestoreError(err, OperationType.WRITE, path);
+  }
+}
+
+export async function toggleBarbershopActive(shopId: string, active: boolean): Promise<void> {
+  const path = `barbershops/${shopId}`;
+  try {
+    await updateDoc(doc(db, 'barbershops', shopId), {
+      active,
+      updatedAt: serverTimestamp(),
+    });
+  } catch (err) {
+    handleFirestoreError(err, OperationType.UPDATE, path);
+  }
+}
+
+export async function deleteBarbershop(shopId: string): Promise<void> {
+  if (shopId === DEFAULT_SHOP_ID) return;
+  const path = `barbershops/${shopId}`;
+  try {
+    await deleteDoc(doc(db, 'barbershops', shopId));
+  } catch (err) {
+    handleFirestoreError(err, OperationType.DELETE, path);
+  }
+}
+
+export async function fetchClientProfile(uid: string): Promise<ClientProfile | null> {
+  const path = `clientProfiles/${uid}`;
+  try {
+    const snap = await getDoc(doc(db, 'clientProfiles', uid));
+    if (!snap.exists()) return null;
+    return snap.data() as ClientProfile;
+  } catch {
+    return null;
+  }
+}
+
+export async function saveClientProfile(
+  uid: string,
+  preferredShopId: string,
+  adheredShopIds: string[],
+): Promise<void> {
+  const cleanIds = Array.from(
+    new Set(
+      adheredShopIds
+        .map((id) => sanitizeText(id, 128))
+        .filter((id) => /^[a-zA-Z0-9_-]+$/.test(id)),
+    ),
+  ).slice(0, 30);
+  const safePreferred = /^[a-zA-Z0-9_-]+$/.test(preferredShopId)
+    ? preferredShopId
+    : DEFAULT_SHOP_ID;
+
+  try {
+    await setDoc(doc(db, 'clientProfiles', uid), {
+      uid,
+      preferredShopId: safePreferred,
+      adheredShopIds: cleanIds.includes(safePreferred)
+        ? cleanIds
+        : [...cleanIds.slice(0, 29), safePreferred],
+      updatedAt: serverTimestamp(),
+    });
+  } catch {
+    // Non-blocking fallback to localStorage
+  }
+}
 
 export async function fetchClinicSettings(): Promise<ClinicSettings | null> {
   const path = 'clinicSettings/default';
@@ -100,23 +359,41 @@ export async function saveClinicSettings(settings: ClinicSettings): Promise<void
   }
 }
 
-export async function fetchActiveProfessionals(): Promise<Professional[]> {
+export async function fetchActiveProfessionals(shopId?: string): Promise<Professional[]> {
   const path = 'professionals';
   try {
-    const q = query(collection(db, path), where('active', '==', true), limit(30));
+    const q = shopId
+      ? query(
+          collection(db, path),
+          where('active', '==', true),
+          where('shopId', '==', shopId),
+          limit(30),
+        )
+      : query(collection(db, path), where('active', '==', true), limit(50));
     const snap = await getDocs(q);
-    return snap.docs.map((d) => ({ id: d.id, ...(d.data() as Omit<Professional, 'id'>) }));
+    return snap.docs.map((d) => ({
+      id: d.id,
+      shopId: DEFAULT_SHOP_ID,
+      ...(d.data() as Omit<Professional, 'id'>),
+    }));
   } catch (err) {
     handleFirestoreError(err, OperationType.LIST, path);
   }
 }
 
-export async function fetchAllProfessionals(): Promise<Professional[]> {
+export async function fetchAllProfessionals(shopId?: string): Promise<Professional[]> {
   const path = 'professionals';
   try {
-    const q = query(collection(db, path), limit(50));
+    const q =
+      shopId && shopId !== '*'
+        ? query(collection(db, path), where('shopId', '==', shopId), limit(50))
+        : query(collection(db, path), limit(80));
     const snap = await getDocs(q);
-    return snap.docs.map((d) => ({ id: d.id, ...(d.data() as Omit<Professional, 'id'>) }));
+    return snap.docs.map((d) => ({
+      id: d.id,
+      shopId: DEFAULT_SHOP_ID,
+      ...(d.data() as Omit<Professional, 'id'>),
+    }));
   } catch (err) {
     handleFirestoreError(err, OperationType.LIST, path);
   }
@@ -141,8 +418,10 @@ export async function createProfessional(
     .slice(0, LIMITS.maxHours);
 
   const safeHours = cleanHours.length > 0 ? cleanHours : PERSISTED_HALF_HOUR_SLOTS;
+  const shopId = sanitizeText(input.shopId || DEFAULT_SHOP_ID, 128) || DEFAULT_SHOP_ID;
 
   const payload = {
+    shopId,
     name: sanitizeText(input.name, LIMITS.personName),
     specialty: sanitizeText(input.specialty, LIMITS.specialty),
     crm: sanitizeText(input.crm || 'SILLA-04', LIMITS.crm),
@@ -161,7 +440,7 @@ export async function createProfessional(
 
   try {
     await setDoc(doc(db, 'professionals', id), payload);
-    return { id, ...input, telemedicineEnabled: false, availableHours: safeHours };
+    return { id, ...input, shopId, telemedicineEnabled: false, availableHours: safeHours };
   } catch (err) {
     handleFirestoreError(err, OperationType.CREATE, path);
   }
@@ -201,13 +480,15 @@ export async function ensureClinicInitializedForAdmin(user: User): Promise<boole
   }
 
   const settingsRef = doc(db, 'clinicSettings', 'default');
+  const defaultShopRef = doc(db, 'barbershops', DEFAULT_SHOP_ID);
   const masterStaffRef = doc(db, 'staffMembers', user.uid);
   try {
-    const [existingSettings, existingMaster] = await Promise.all([
+    const [existingSettings, existingDefaultShop, existingMaster] = await Promise.all([
       getDoc(settingsRef),
+      getDoc(defaultShopRef),
       getDoc(masterStaffRef),
     ]);
-    if (existingSettings.exists() && existingMaster.exists()) {
+    if (existingSettings.exists() && existingDefaultShop.exists() && existingMaster.exists()) {
       return false;
     }
 
@@ -222,10 +503,43 @@ export async function ensureClinicInitializedForAdmin(user: User): Promise<boole
         const { id, ...rest } = prof;
         batch.set(doc(db, 'professionals', id), {
           ...rest,
+          shopId: rest.shopId || DEFAULT_SHOP_ID,
           createdAt: serverTimestamp(),
           updatedAt: serverTimestamp(),
         });
       }
+    }
+
+    if (!existingDefaultShop.exists()) {
+      const baseSettings = existingSettings.exists()
+        ? (existingSettings.data() as ClinicSettings)
+        : DEFAULT_CLINIC_SETTINGS;
+      batch.set(defaultShopRef, {
+        ...DEFAULT_BARBERSHOP,
+        shopId: DEFAULT_SHOP_ID,
+        name: sanitizeText(baseSettings.clinicName || DEFAULT_BARBERSHOP.name, LIMITS.clinicName),
+        slug: normalizeShopSlug(baseSettings.clinicName || DEFAULT_BARBERSHOP.name).slice(0, 80),
+        tagline: sanitizeText(baseSettings.tagline || DEFAULT_BARBERSHOP.tagline, LIMITS.tagline),
+        address: sanitizeText(baseSettings.address || DEFAULT_BARBERSHOP.address, LIMITS.address),
+        city: sanitizeText(baseSettings.city || DEFAULT_BARBERSHOP.city, LIMITS.city),
+        openingHours: sanitizeText(
+          baseSettings.openingHours || DEFAULT_BARBERSHOP.openingHours,
+          LIMITS.openingHours,
+        ),
+        receptionWhatsapp: sanitizeWhatsappDisplay(
+          baseSettings.receptionWhatsapp || DEFAULT_BARBERSHOP.receptionWhatsapp,
+        ),
+        whatsappDefaultMessage: sanitizeText(
+          baseSettings.whatsappDefaultMessage || DEFAULT_BARBERSHOP.whatsappDefaultMessage,
+          LIMITS.whatsappMsg,
+        ),
+        paymentInstructions: sanitizeText(
+          baseSettings.telemedicineInstructions || DEFAULT_BARBERSHOP.paymentInstructions,
+          LIMITS.telemedicineInstructions,
+        ),
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
     }
 
     if (!existingMaster.exists()) {
@@ -236,6 +550,7 @@ export async function ensureClinicInitializedForAdmin(user: User): Promise<boole
         displayName: sanitizeText(user.displayName || 'Administrador Master', LIMITS.personName),
         role: 'admin',
         professionalId: '',
+        shopId: DEFAULT_SHOP_ID,
         accessKeyHash: randomMasterHash,
         active: true,
         createdAt: serverTimestamp(),
@@ -364,6 +679,7 @@ export async function verifyProfessionalEmailAndKey(
     }
 
     const assignedRole: StaffRole = isBootstrappedOwner ? 'admin' : 'doctor';
+    const assignedShopId = sanitizeText(keyData.shopId || DEFAULT_SHOP_ID, 128) || DEFAULT_SHOP_ID;
     const newStaff: Omit<StaffMember, 'createdAt' | 'updatedAt'> = {
       uid: user.uid,
       email: normalizedUserEmail,
@@ -373,6 +689,7 @@ export async function verifyProfessionalEmailAndKey(
       ),
       role: assignedRole,
       professionalId: keyData.professionalId || '',
+      shopId: assignedShopId,
       accessKeyHash: keyHash,
       active: true,
     };
@@ -602,6 +919,7 @@ export async function redeemProfessionalRecoveryToken(
 
     const isBootstrappedOwner = normalizedUserEmail === BOOTSTRAP_ADMIN_EMAIL;
     const assignedRole: StaffRole = isBootstrappedOwner ? 'admin' : 'doctor';
+    const assignedShopId = sanitizeText(keyData.shopId || DEFAULT_SHOP_ID, 128) || DEFAULT_SHOP_ID;
     const newStaff: Omit<StaffMember, 'createdAt' | 'updatedAt'> = {
       uid: user.uid,
       email: normalizedUserEmail,
@@ -611,6 +929,7 @@ export async function redeemProfessionalRecoveryToken(
       ),
       role: assignedRole,
       professionalId: keyData.professionalId || '',
+      shopId: assignedShopId,
       accessKeyHash: keyHash,
       active: true,
     };
@@ -640,6 +959,7 @@ export async function createAccessKey(params: {
   role: StaffRole;
   tokenPurpose?: TokenPurpose;
   professionalId: string;
+  shopId?: string;
   singleUse?: boolean;
   expiresInHours?: number | null;
   createdByUid: string;
@@ -649,6 +969,7 @@ export async function createAccessKey(params: {
   const cleanEmail = sanitizeText(params.allowedEmail.trim().toLowerCase(), LIMITS.email);
   const purpose: TokenPurpose = params.tokenPurpose || 'access';
   const singleUse = Boolean(params.singleUse);
+  const shopId = sanitizeText(params.shopId || DEFAULT_SHOP_ID, 128) || DEFAULT_SHOP_ID;
   const expiresAtTs =
     params.expiresInHours && params.expiresInHours > 0
       ? Timestamp.fromMillis(Date.now() + params.expiresInHours * 60 * 60 * 1000)
@@ -661,6 +982,7 @@ export async function createAccessKey(params: {
     role: params.role,
     tokenPurpose: purpose,
     professionalId: sanitizeText(params.professionalId, 128),
+    shopId,
     active: true,
     singleUse,
     createdByUid: params.createdByUid,
@@ -682,6 +1004,7 @@ export async function createAccessKey(params: {
       role: params.role,
       tokenPurpose: purpose,
       professionalId: String(record.professionalId),
+      shopId,
       active: true,
       singleUse,
       expiresAt: expiresAtTs,
@@ -759,14 +1082,27 @@ export async function fetchReservedSlotsForDate(
 export function subscribeBlockedSlots(
   onData: (slots: BookedSlot[]) => void,
   onError?: (err: unknown) => void,
+  shopId?: string,
 ): Unsubscribe {
   const path = 'bookedSlots';
-  const q = query(collection(db, path), where('status', '==', 'blocked'), limit(120));
+  const q =
+    shopId && shopId !== '*'
+      ? query(
+          collection(db, path),
+          where('shopId', '==', shopId),
+          where('status', '==', 'blocked'),
+          limit(120),
+        )
+      : query(collection(db, path), where('status', '==', 'blocked'), limit(120));
   return onSnapshot(
     q,
     (snap) => {
       const items = snap.docs
-        .map((d) => ({ id: d.id, ...(d.data() as Omit<BookedSlot, 'id'>) }))
+        .map((d) => ({
+          id: d.id,
+          shopId: DEFAULT_SHOP_ID,
+          ...(d.data() as Omit<BookedSlot, 'id'>),
+        }))
         .sort((a, b) => `${a.date} ${a.time}`.localeCompare(`${b.date} ${b.time}`));
       onData(items);
     },
@@ -780,11 +1116,13 @@ export function subscribeBlockedSlots(
 export async function blockScheduleSlots(params: {
   staffUid: string;
   professionalId: string;
+  shopId?: string;
   dates: string[];
   times: string[];
   reason: string;
 }): Promise<{ blockedCount: number; skippedReserved: number }> {
   const cleanReason = sanitizeText(params.reason || 'Horario bloqueado', LIMITS.blockReason);
+  const shopId = sanitizeText(params.shopId || DEFAULT_SHOP_ID, 128) || DEFAULT_SHOP_ID;
   let blockedCount = 0;
   let skippedReserved = 0;
 
@@ -813,6 +1151,7 @@ export async function blockScheduleSlots(params: {
     }
 
     batch.set(slotRef, {
+      shopId,
       professionalId: params.professionalId,
       date: c.date,
       time: c.time,
@@ -854,6 +1193,7 @@ export interface CreateBarberBookingInput {
   professional: Professional;
   service: BarberService;
   currency?: 'BRL' | 'USD';
+  shopId?: string;
   shopName?: string;
   date: string;
   time: string;
@@ -916,8 +1256,12 @@ export async function createAppointmentAtomic(
   // Always starts as Pendiente de pago (15%) ('scheduled' or 'triage_completed' if reference attached)
   const hasRef = Boolean(input.paymentReference && input.paymentReference.trim().length >= 3);
   const status: AppointmentStatus = hasRef ? 'triage_completed' : 'scheduled';
+  const shopId =
+    sanitizeText(input.professional.shopId || input.shopId || DEFAULT_SHOP_ID, 128) ||
+    DEFAULT_SHOP_ID;
 
   const appointmentDoc = {
+    shopId,
     protocol,
     patientUid: input.patientUid,
     patientName: sanitizeText(input.patientName, LIMITS.personName),
@@ -946,6 +1290,7 @@ export async function createAppointmentAtomic(
     for (const slotTime of occupiedTimes) {
       const slotId = makeSlotDocId(input.professional.id, input.date, slotTime);
       batch.set(doc(db, 'bookedSlots', slotId), {
+        shopId,
         professionalId: input.professional.id,
         date: input.date,
         time: slotTime,
@@ -1167,6 +1512,7 @@ export async function rescheduleAppointmentAtomic(params: {
       const newId = newSlotIds[i];
       if (!oldSlotIds.includes(newId)) {
         batch.set(doc(db, 'bookedSlots', newId), {
+          shopId: appointment.shopId || DEFAULT_SHOP_ID,
           professionalId: appointment.professionalId,
           date: newDate,
           time: newTimes[i],
@@ -1289,7 +1635,16 @@ export async function sendAppointmentReminderEmail(params: {
         .filter(Boolean)
         .join('\n');
 
-  const gmailUrl = buildGmailComposeUrl(appointment.patientEmail, subject, body);
+  const confirmUrl =
+    typeof window !== 'undefined' && window.location.origin.startsWith('http')
+      ? `${window.location.origin}/?confirm=${encodeURIComponent(appointment.id)}&protocol=${encodeURIComponent(appointment.protocol)}`
+      : '';
+
+  const gmailUrl = buildGmailComposeUrl(
+    appointment.patientEmail,
+    subject,
+    confirmUrl ? `${body}\n\n${isPt ? 'Confirmar presença online' : 'Confirmar asistencia online'}: ${confirmUrl}` : body,
+  );
 
   let delivered = false;
   let provider = 'none';
@@ -1298,6 +1653,7 @@ export async function sendAppointmentReminderEmail(params: {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
+        appointmentId: appointment.id,
         patientName: appointment.patientName,
         patientEmail: appointment.patientEmail,
         professionalName: appointment.professionalName,
@@ -1306,10 +1662,12 @@ export async function sendAppointmentReminderEmail(params: {
         balance85: formatCurrency(pricing.balance85, cur),
         totalPrice: formatCurrency(pricing.totalPrice, cur),
         dateLabel,
-        time: appointment.time,
+        time: slotRange,
         protocol: appointment.protocol,
         clinicName: shopName,
         customNote: customNote || '',
+        lang,
+        confirmUrl,
       }),
     });
     if (resp.ok) {
@@ -1353,14 +1711,22 @@ export function subscribePatientAppointments(
 export function subscribeClinicAppointments(
   onData: (appointments: Appointment[]) => void,
   onError?: (err: unknown) => void,
+  shopId?: string,
 ): Unsubscribe {
   const path = 'appointments';
-  const q = query(collection(db, path), limit(80));
+  const q =
+    shopId && shopId !== '*'
+      ? query(collection(db, path), where('shopId', '==', shopId), limit(120))
+      : query(collection(db, path), limit(120));
   return onSnapshot(
     q,
     (snap) => {
       const items = snap.docs
-        .map((d) => ({ id: d.id, ...(d.data() as Omit<Appointment, 'id'>) }))
+        .map((d) => ({
+          id: d.id,
+          shopId: DEFAULT_SHOP_ID,
+          ...(d.data() as Omit<Appointment, 'id'>),
+        }))
         .sort((a, b) => `${a.date} ${a.time}`.localeCompare(`${b.date} ${b.time}`));
       onData(items);
     },
@@ -1487,10 +1853,14 @@ export async function submitTokenRequest(params: {
   purpose: TokenPurpose;
   note: string;
   clinicName: string;
+  shopId?: string;
+  shopName?: string;
 }): Promise<SubmitTokenRequestResult> {
   const cleanName = sanitizeText(params.requesterName, LIMITS.personName);
   const cleanEmail = sanitizeText(params.requesterEmail.toLowerCase(), LIMITS.email);
   const cleanNote = sanitizeText(params.note, 300);
+  const cleanShopId = sanitizeText(params.shopId || '', 128);
+  const cleanShopName = sanitizeText(params.shopName || params.clinicName, LIMITS.clinicName);
 
   let emailDelivered = false;
   let emailProvider = 'none';
@@ -1527,6 +1897,8 @@ export async function submitTokenRequest(params: {
         requesterEmail: cleanEmail,
         purpose: params.purpose,
         note: cleanNote,
+        ...(cleanShopId ? { shopId: cleanShopId } : {}),
+        ...(cleanShopName ? { shopName: cleanShopName } : {}),
         targetAdminEmail: BOOTSTRAP_ADMIN_EMAIL,
         status: 'pending' as TokenRequestStatus,
         emailDelivered,

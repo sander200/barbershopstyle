@@ -24,21 +24,26 @@ import {
   UserX,
   Users,
 } from 'lucide-react';
-import { BOOTSTRAP_ADMIN_EMAIL } from '../data/defaults';
+import { BOOTSTRAP_ADMIN_EMAIL, DEFAULT_BARBERSHOP, DEFAULT_SHOP_ID } from '../data/defaults';
 import {
   buildGmailComposeUrl,
   createAccessKey,
+  createBarbershop,
   createProfessional,
+  deleteBarbershop,
   deleteProfessional,
   deleteStaffMember,
   fetchAccessKeys,
+  fetchAllBarbershops,
   fetchAllProfessionals,
   fetchStaffMembers,
+  saveBarbershop,
   saveClinicSettings,
   sendPatientPasswordResetEmail,
   signInPatientWithEmail,
   subscribeAdminTokenRequests,
   toggleAccessKeyActive,
+  toggleBarbershopActive,
   toggleProfessionalActive,
   toggleStaffMemberActive,
   updateTokenRequestStatus,
@@ -46,6 +51,7 @@ import {
 import {
   LIMITS,
   type AccessKeyRecord,
+  type Barbershop,
   type ClinicSettings,
   type CurrencyCode,
   type Professional,
@@ -56,6 +62,7 @@ import {
   type TokenPurpose,
   type TokenRequest,
 } from '../types/clinic';
+import { shouldPrioritizeEmailPasswordAuth } from '../utils/platform';
 import {
   calculateDepositBreakdown,
   encodeProfessionalShopBio,
@@ -87,6 +94,7 @@ export interface AdminAppProps {
   authReady: boolean;
   standaloneAdminMode: boolean;
   clinicSettings: ClinicSettings;
+  barbershops: Barbershop[];
   regionalConfig: RegionalShopConfig;
   detectedRegion: RegionCode;
   region: RegionCode;
@@ -95,6 +103,7 @@ export interface AdminAppProps {
   onSignInGoogle: () => Promise<User | null>;
   onSignOut: () => Promise<void>;
   onSettingsUpdated: (settings: ClinicSettings) => void;
+  onBarbershopsUpdated: (shops: Barbershop[]) => void;
   onProfessionalsUpdated: (professionals: Professional[]) => void;
   onExitAdmin: () => void;
   onNotify: (message: string, tone?: 'success' | 'error') => void;
@@ -105,6 +114,7 @@ export default function AdminApp({
   authReady,
   standaloneAdminMode,
   clinicSettings,
+  barbershops,
   regionalConfig,
   detectedRegion,
   region,
@@ -113,10 +123,12 @@ export default function AdminApp({
   onSignInGoogle,
   onSignOut,
   onSettingsUpdated,
+  onBarbershopsUpdated,
   onProfessionalsUpdated,
   onExitAdmin,
   onNotify,
 }: AdminAppProps) {
+  const preferEmailPassword = shouldPrioritizeEmailPasswordAuth();
   const isVerifiedMaster = Boolean(
     user?.emailVerified && user.email?.toLowerCase() === BOOTSTRAP_ADMIN_EMAIL,
   );
@@ -134,10 +146,12 @@ export default function AdminApp({
   const [staffMembers, setStaffMembers] = useState<StaffMember[]>([]);
   const [tokenRequests, setTokenRequests] = useState<TokenRequest[]>([]);
   const [allProfessionals, setAllProfessionals] = useState<Professional[]>([]);
+  const [allShops, setAllShops] = useState<Barbershop[]>(barbershops);
 
   // SHA-256 Token issuance form
   const [newKeyLabel, setNewKeyLabel] = useState('');
   const [newKeyEmail, setNewKeyEmail] = useState('');
+  const [newKeyShopId, setNewKeyShopId] = useState<string>(DEFAULT_SHOP_ID);
   const [newKeyCode, setNewKeyCode] = useState(() => generateAccessKeyCode());
   const [newKeyPurpose, setNewKeyPurpose] = useState<TokenPurpose>('access');
   const [newKeyExpiresHours, setNewKeyExpiresHours] = useState<number>(168); // 7 days default
@@ -152,7 +166,16 @@ export default function AdminApp({
     expiresHours: number;
   } | null>(null);
 
+  // Multi-barbershop tenant creation form
+  const [newShopName, setNewShopName] = useState('');
+  const [newShopAddress, setNewShopAddress] = useState('');
+  const [newShopHours, setNewShopHours] = useState('Lun a Sáb, 09:00 a 20:00');
+  const [newShopWhatsapp, setNewShopWhatsapp] = useState('+55 11 98450-2210');
+  const [newShopPixKey, setNewShopPixKey] = useState('');
+  const [creatingShop, setCreatingShop] = useState(false);
+
   // Barber creation state
+  const [newProfShopId, setNewProfShopId] = useState<string>(DEFAULT_SHOP_ID);
   const [newProfShopName, setNewProfShopName] = useState(clinicSettings.clinicName);
   const [newProfPixKey, setNewProfPixKey] = useState(regionalConfig.pixKey);
   const [newProfName, setNewProfName] = useState('');
@@ -183,14 +206,18 @@ export default function AdminApp({
     if (!isVerifiedMaster) return;
     setLoadingData(true);
     try {
-      const [keys, staff, profs] = await Promise.all([
+      const [keys, staff, profs, shops] = await Promise.all([
         fetchAccessKeys(),
         fetchStaffMembers(),
         fetchAllProfessionals(),
+        fetchAllBarbershops().catch(() => barbershops),
       ]);
       setAccessKeys(keys);
       setStaffMembers(staff);
       setAllProfessionals(profs);
+      const effectiveShops = shops.length > 0 ? shops : [DEFAULT_BARBERSHOP];
+      setAllShops(effectiveShops);
+      onBarbershopsUpdated(effectiveShops.filter((s) => s.active !== false));
       onProfessionalsUpdated(profs.filter((p) => p.active));
     } catch {
       onNotify(
@@ -228,8 +255,8 @@ export default function AdminApp({
   );
 
   const registeredShops = useMemo(
-    () => getRegisteredBarbershops(allProfessionals, clinicSettings, regionalConfig),
-    [allProfessionals, clinicSettings, regionalConfig],
+    () => getRegisteredBarbershops(allProfessionals, clinicSettings, regionalConfig, allShops),
+    [allProfessionals, clinicSettings, regionalConfig, allShops],
   );
 
   const handleEmailSignIn = async (e: React.FormEvent) => {
@@ -314,6 +341,7 @@ export default function AdminApp({
         role: 'doctor',
         tokenPurpose: newKeyPurpose,
         professionalId: '',
+        shopId: newKeyShopId || DEFAULT_SHOP_ID,
         singleUse: newKeySingleUse,
         expiresInHours: newKeyExpiresHours > 0 ? newKeyExpiresHours : null,
         createdByUid: user.uid,
@@ -366,6 +394,7 @@ export default function AdminApp({
         role: 'doctor',
         tokenPurpose: req.purpose,
         professionalId: '',
+        shopId: req.shopId || newKeyShopId || DEFAULT_SHOP_ID,
         singleUse: true,
         expiresInHours: 168,
         createdByUid: user.uid,
@@ -441,6 +470,7 @@ export default function AdminApp({
         role: member.role,
         tokenPurpose: 'recovery',
         professionalId: member.professionalId || '',
+        shopId: member.shopId || DEFAULT_SHOP_ID,
         singleUse: true,
         expiresInHours: 48,
         createdByUid: user.uid,
@@ -509,6 +539,91 @@ export default function AdminApp({
     }
   };
 
+  const handleCreateBarbershop = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (newShopName.trim().length < 2) {
+      onNotify(
+        tr(lang, 'Ingresa el nombre de la nueva barbería.', 'Informe o nome da nova barbearia.'),
+        'error',
+      );
+      return;
+    }
+    setCreatingShop(true);
+    try {
+      const created = await createBarbershop({
+        name: newShopName.trim(),
+        tagline: clinicSettings.tagline,
+        address: newShopAddress.trim() || clinicSettings.address,
+        city: clinicSettings.city,
+        openingHours: newShopHours.trim() || clinicSettings.openingHours,
+        receptionWhatsapp: newShopWhatsapp.trim() || clinicSettings.receptionWhatsapp,
+        whatsappDefaultMessage: clinicSettings.whatsappDefaultMessage,
+        paymentInstructions: clinicSettings.telemedicineInstructions,
+        pixKey: newShopPixKey.trim() || regionalDraft.pixKey,
+        regionMode: regionalDraft.mode,
+        pricesBRL: { ...regionalDraft.pricesBRL },
+        pricesUSD: { ...regionalDraft.pricesUSD },
+        active: true,
+      });
+      const updated = [...allShops, created];
+      setAllShops(updated);
+      onBarbershopsUpdated(updated.filter((s) => s.active !== false));
+      setNewProfShopId(created.shopId);
+      setNewProfShopName(created.name);
+      setNewProfPixKey(created.pixKey);
+      setNewKeyShopId(created.shopId);
+      setNewShopName('');
+      setNewShopAddress('');
+      setNewShopPixKey('');
+      onNotify(
+        tr(
+          lang,
+          `Barbería "${created.name}" creada con aislamiento independiente (ID: ${created.shopId}).`,
+          `Barbearia "${created.name}" criada com isolamento independente (ID: ${created.shopId}).`,
+        ),
+      );
+    } catch {
+      onNotify(
+        tr(lang, 'No fue posible crear la barbería.', 'Não foi possível criar a barbearia.'),
+        'error',
+      );
+    } finally {
+      setCreatingShop(false);
+    }
+  };
+
+  const handleToggleShop = async (shop: Barbershop) => {
+    if (shop.shopId === DEFAULT_SHOP_ID) return;
+    try {
+      const next = !shop.active;
+      await toggleBarbershopActive(shop.shopId, next);
+      const updated = allShops.map((s) => (s.shopId === shop.shopId ? { ...s, active: next } : s));
+      setAllShops(updated);
+      onBarbershopsUpdated(updated.filter((s) => s.active !== false));
+    } catch {
+      onNotify(
+        tr(lang, 'No fue posible actualizar la barbería.', 'Não foi possível atualizar a barbearia.'),
+        'error',
+      );
+    }
+  };
+
+  const handleDeleteShop = async (shop: Barbershop) => {
+    if (shop.shopId === DEFAULT_SHOP_ID) return;
+    try {
+      await deleteBarbershop(shop.shopId);
+      const updated = allShops.filter((s) => s.shopId !== shop.shopId);
+      setAllShops(updated);
+      onBarbershopsUpdated(updated.filter((s) => s.active !== false));
+      onNotify(tr(lang, `Barbería ${shop.name} eliminada.`, `Barbearia ${shop.name} removida.`));
+    } catch {
+      onNotify(
+        tr(lang, 'No fue posible eliminar la barbería.', 'Não foi possível remover a barbearia.'),
+        'error',
+      );
+    }
+  };
+
   const handleCreateProfessional = async (e: React.FormEvent) => {
     e.preventDefault();
     if (newProfName.trim().length < 2 || newProfSpecialty.trim().length < 2) {
@@ -520,8 +635,10 @@ export default function AdminApp({
     }
     setCreatingProf(true);
     try {
-      const targetShopName = newProfShopName.trim() || clinicSettings.clinicName;
-      const targetPix = newProfPixKey.trim() || regionalConfig.pixKey;
+      const matchedShop = allShops.find((s) => s.shopId === newProfShopId);
+      const targetShopId = matchedShop?.shopId || DEFAULT_SHOP_ID;
+      const targetShopName = matchedShop?.name || newProfShopName.trim() || clinicSettings.clinicName;
+      const targetPix = newProfPixKey.trim() || matchedShop?.pixKey || regionalConfig.pixKey;
       const rawBio =
         newProfBio.trim() ||
         tr(
@@ -530,6 +647,7 @@ export default function AdminApp({
           `Barbeiro especialista em ${newProfSpecialty.trim()}.`,
         );
       const created = await createProfessional({
+        shopId: targetShopId,
         name: newProfName.trim(),
         specialty: newProfSpecialty.trim(),
         crm:
@@ -611,6 +729,26 @@ export default function AdminApp({
         zoomMeetingUrl: encodeRegionalConfig(regionalDraft),
       };
       await saveClinicSettings(payload);
+      await saveBarbershop(
+        {
+          ...(allShops.find((s) => s.shopId === DEFAULT_SHOP_ID) || DEFAULT_BARBERSHOP),
+          shopId: DEFAULT_SHOP_ID,
+          name: settingsForm.clinicName,
+          tagline: settingsForm.tagline,
+          address: settingsForm.address,
+          city: settingsForm.city,
+          openingHours: settingsForm.openingHours,
+          receptionWhatsapp: settingsForm.receptionWhatsapp,
+          whatsappDefaultMessage: settingsForm.whatsappDefaultMessage,
+          paymentInstructions: settingsForm.telemedicineInstructions,
+          pixKey: regionalDraft.pixKey,
+          regionMode: regionalDraft.mode,
+          pricesBRL: regionalDraft.pricesBRL,
+          pricesUSD: regionalDraft.pricesUSD,
+          active: true,
+        },
+        { allowActiveUpdate: true },
+      ).catch(() => null);
       onSettingsUpdated(payload);
       onNotify(tr(lang, 'Configuración general guardada.', 'Configurações gerais salvas.'));
     } catch {
@@ -634,9 +772,9 @@ export default function AdminApp({
   // ==================== GATE 2: NOT SIGNED IN ====================
   if (!user) {
     return (
-      <div className="min-h-screen bg-[#0E2144] text-white flex flex-col">
+      <div className="min-h-screen bg-[#0E2144] text-white flex flex-col safe-bottom">
         <div className="h-[3px] w-full barber-pole-stripe" aria-hidden="true" />
-        <header className="max-w-5xl w-full mx-auto px-4 sm:px-6 h-16 flex items-center justify-between">
+        <header className="max-w-5xl w-full mx-auto px-4 sm:px-6 min-h-16 safe-top flex items-center justify-between">
           <BarbershopLogo inverted />
           <div className="flex items-center gap-2">
             <div className="inline-flex p-0.5 rounded-lg bg-white/10 text-[11px] font-bold">
@@ -752,23 +890,27 @@ export default function AdminApp({
               </button>
             </form>
 
-            <div className="relative py-1 flex items-center justify-center">
-              <div className="border-t border-slate-200 w-full" />
-              <span className="bg-white px-3 text-[11px] font-semibold text-slate-400 shrink-0">
-                {tr(lang, 'o Web', 'ou Web')}
-              </span>
-              <div className="border-t border-slate-200 w-full" />
-            </div>
+            {!preferEmailPassword && (
+              <>
+                <div className="relative py-1 flex items-center justify-center">
+                  <div className="border-t border-slate-200 w-full" />
+                  <span className="bg-white px-3 text-[11px] font-semibold text-slate-400 shrink-0">
+                    {tr(lang, 'o Web', 'ou Web')}
+                  </span>
+                  <div className="border-t border-slate-200 w-full" />
+                </div>
 
-            <button
-              type="button"
-              disabled={authBusy}
-              onClick={() => void onSignInGoogle()}
-              className="w-full min-h-[46px] rounded-xl bg-[#C82333] hover:bg-[#A61B29] text-white text-sm font-bold inline-flex items-center justify-center gap-2 cursor-pointer"
-            >
-              <KeyRound className="w-4 h-4" />
-              {tr(lang, 'Continuar con Google (Master)', 'Continuar com Google (Master)')}
-            </button>
+                <button
+                  type="button"
+                  disabled={authBusy}
+                  onClick={() => void onSignInGoogle()}
+                  className="w-full min-h-[46px] rounded-xl bg-[#C82333] hover:bg-[#A61B29] text-white text-sm font-bold inline-flex items-center justify-center gap-2 cursor-pointer"
+                >
+                  <KeyRound className="w-4 h-4" />
+                  {tr(lang, 'Continuar con Google (Master)', 'Continuar com Google (Master)')}
+                </button>
+              </>
+            )}
           </div>
         </main>
       </div>
@@ -850,9 +992,12 @@ export default function AdminApp({
   ];
 
   return (
-    <div className="min-h-screen bg-[#F6F8FC] text-[#0F1D3A] flex flex-col">
+    <div className="min-h-[100dvh] bg-[#F6F8FC] text-[#0F1D3A] flex flex-col safe-bottom">
+      <a href="#admin-main" className="skip-link">
+        {tr(lang, 'Saltar a consola administrativa', 'Pular para o console administrativo')}
+      </a>
       <div className="h-[3px] w-full barber-pole-stripe" aria-hidden="true" />
-      <header className="sticky top-0 z-30 bg-[#132B54] text-white border-b border-white/10">
+      <header className="sticky top-0 z-30 bg-[#132B54] text-white border-b border-white/10 safe-top">
         <div className="max-w-7xl mx-auto px-4 sm:px-6 h-16 flex items-center justify-between gap-3">
           <div className="flex items-center gap-3 min-w-0">
             <BarbershopLogo inverted compact />
@@ -948,7 +1093,7 @@ export default function AdminApp({
         </div>
       </header>
 
-      <main className="flex-1 max-w-7xl w-full mx-auto p-4 sm:p-6 space-y-6">
+      <main id="admin-main" className="flex-1 max-w-7xl w-full mx-auto p-4 sm:p-6 space-y-6">
         {/* ==================== TAB 1: TOKENS SHA-256 & INBOX ==================== */}
         {activeTab === 'tokens' && (
           <div className="space-y-6 tab-panel-enter">
@@ -1075,6 +1220,23 @@ export default function AdminApp({
                     placeholder={tr(lang, 'Ej.: Barbero Mateo · Silla 1', 'Ex.: Barbeiro Lucas · Cadeira 1')}
                     className="w-full min-h-[42px] px-3.5 text-sm border border-slate-300 rounded-xl"
                   />
+                </div>
+
+                <div>
+                  <label className="block text-xs font-semibold text-slate-700 mb-1">
+                    {tr(lang, 'Barbería (aislamiento tenant) *', 'Barbearia (isolamento tenant) *')}
+                  </label>
+                  <select
+                    value={newKeyShopId}
+                    onChange={(e) => setNewKeyShopId(e.target.value)}
+                    className="w-full min-h-[42px] px-3.5 text-sm border border-slate-300 rounded-xl bg-white"
+                  >
+                    {allShops.map((shop) => (
+                      <option key={shop.shopId} value={shop.shopId}>
+                        {shop.name} ({shop.shopId})
+                      </option>
+                    ))}
+                  </select>
                 </div>
 
                 <div>
@@ -1372,10 +1534,146 @@ export default function AdminApp({
 
         {/* ==================== TAB 3: BARBERS & BARBERSHOPS ==================== */}
         {activeTab === 'barbers' && (
-          <section className="bg-white border border-slate-200/90 rounded-2xl p-5 sm:p-6 space-y-5 tab-panel-enter">
+          <section className="space-y-6 tab-panel-enter">
+            {/* Multi-Barbershop Tenant Management */}
+            <div className="bg-white border border-slate-200/90 rounded-2xl p-5 sm:p-6 space-y-5">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div>
+                  <h2 className="text-base font-bold text-[#132B54] inline-flex items-center gap-2">
+                    <Store className="w-4 h-4 text-[#C82333]" />
+                    {tr(
+                      lang,
+                      'Barberías Multi-Tenant en Firestore',
+                      'Barbearias Multi-Tenant no Firestore',
+                    )}
+                  </h2>
+                  <p className="text-xs text-slate-500 mt-0.5">
+                    {tr(
+                      lang,
+                      'Cada barbería posee su propio shopId, PIX, dirección, horarios, precios BR/VE y citas aisladas.',
+                      'Cada barbearia possui seu próprio shopId, PIX, endereço, horários, preços BR/VE e agendamentos isolados.',
+                    )}
+                  </p>
+                </div>
+                <span className="text-xs font-mono font-bold text-[#132B54] bg-[#EEF3FA] px-3 py-1.5 rounded-xl">
+                  {allShops.length} {tr(lang, 'tenant(s)', 'tenant(s)')}
+                </span>
+              </div>
+
+              <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
+                <div className="lg:col-span-7 divide-y divide-slate-100 border border-slate-200 rounded-2xl overflow-hidden">
+                  {allShops.map((shop) => (
+                    <div key={shop.shopId} className="p-4 flex items-center justify-between gap-3">
+                      <div className="min-w-0">
+                        <div className="flex items-center gap-2 flex-wrap">
+                          <p className="text-sm font-bold text-[#0F1D3A] truncate">{shop.name}</p>
+                          <span className="px-2 py-0.5 rounded-md bg-slate-100 text-[10px] font-mono text-slate-600">
+                            {shop.shopId}
+                          </span>
+                        </div>
+                        <p className="text-xs text-slate-600 truncate mt-0.5">
+                          {shop.address} · {shop.openingHours}
+                        </p>
+                        <p className="text-[11px] text-slate-500 font-mono truncate">
+                          PIX: {shop.pixKey || '—'} · WhatsApp: {shop.receptionWhatsapp}
+                        </p>
+                      </div>
+                      <div className="flex items-center gap-2 shrink-0">
+                        {shop.shopId !== DEFAULT_SHOP_ID ? (
+                          <>
+                            <button
+                              type="button"
+                              onClick={() => void handleToggleShop(shop)}
+                              className={`min-h-[34px] px-3 rounded-xl text-xs font-semibold cursor-pointer ${
+                                shop.active
+                                  ? 'bg-emerald-50 text-emerald-800'
+                                  : 'bg-slate-100 text-slate-600'
+                              }`}
+                            >
+                              {shop.active ? tr(lang, 'Activa', 'Ativa') : tr(lang, 'Pausada', 'Pausada')}
+                            </button>
+                            <button
+                              type="button"
+                              aria-label={tr(lang, `Eliminar barbería ${shop.name}`, `Remover barbearia ${shop.name}`)}
+                              onClick={() => void handleDeleteShop(shop)}
+                              className="min-h-[34px] min-w-[34px] inline-flex items-center justify-center rounded-xl text-slate-400 hover:text-red-600 hover:bg-red-50 cursor-pointer"
+                            >
+                              <Trash2 className="w-4 h-4" />
+                            </button>
+                          </>
+                        ) : (
+                          <span className="px-2.5 py-1 rounded-lg bg-[#EEF3FA] text-[#132B54] text-[11px] font-semibold">
+                            {tr(lang, 'Principal', 'Principal')}
+                          </span>
+                        )}
+                      </div>
+                    </div>
+                  ))}
+                </div>
+
+                <form
+                  onSubmit={handleCreateBarbershop}
+                  className="lg:col-span-5 space-y-3 p-5 rounded-2xl bg-[#F6F8FC] border border-slate-200"
+                >
+                  <h3 className="text-sm font-bold text-[#132B54] inline-flex items-center gap-2">
+                    <Plus className="w-4 h-4 text-[#C82333]" />
+                    {tr(lang, 'Registrar Nueva Barbería', 'Cadastrar Nova Barbearia')}
+                  </h3>
+                  <input
+                    type="text"
+                    required
+                    value={newShopName}
+                    onChange={(e) => setNewShopName(e.target.value)}
+                    placeholder={tr(lang, 'Nombre de la barbería *', 'Nome da barbearia *')}
+                    className="w-full min-h-[42px] px-3 text-sm bg-white border border-slate-300 rounded-xl"
+                  />
+                  <input
+                    type="text"
+                    value={newShopAddress}
+                    onChange={(e) => setNewShopAddress(e.target.value)}
+                    placeholder={tr(lang, 'Dirección del local', 'Endereço da unidade')}
+                    className="w-full min-h-[42px] px-3 text-xs bg-white border border-slate-300 rounded-xl"
+                  />
+                  <div className="grid grid-cols-2 gap-2">
+                    <input
+                      type="text"
+                      value={newShopHours}
+                      onChange={(e) => setNewShopHours(e.target.value)}
+                      placeholder="09:00 a 20:00"
+                      className="w-full min-h-[42px] px-3 text-xs bg-white border border-slate-300 rounded-xl"
+                    />
+                    <input
+                      type="text"
+                      value={newShopWhatsapp}
+                      onChange={(e) => setNewShopWhatsapp(e.target.value)}
+                      placeholder="+55 11 98450-2210"
+                      className="w-full min-h-[42px] px-3 text-xs font-mono bg-white border border-slate-300 rounded-xl"
+                    />
+                  </div>
+                  <input
+                    type="text"
+                    value={newShopPixKey}
+                    onChange={(e) => setNewShopPixKey(e.target.value)}
+                    placeholder={tr(lang, 'Clave PIX exclusiva', 'Chave PIX exclusiva')}
+                    className="w-full min-h-[42px] px-3 text-xs font-mono bg-white border border-slate-300 rounded-xl"
+                  />
+                  <button
+                    type="submit"
+                    disabled={creatingShop}
+                    className="w-full min-h-[44px] rounded-xl bg-[#132B54] hover:bg-[#1B3B73] disabled:opacity-50 text-white text-xs font-bold cursor-pointer"
+                  >
+                    {creatingShop
+                      ? tr(lang, 'Creando...', 'Criando...')
+                      : tr(lang, 'Crear Barbería Independiente', 'Criar Barbearia Independente')}
+                  </button>
+                </form>
+              </div>
+            </div>
+
+            <div className="bg-white border border-slate-200/90 rounded-2xl p-5 sm:p-6 space-y-5">
             <div className="flex flex-wrap items-center justify-between gap-2">
               <h2 className="text-base font-bold text-[#132B54]">
-                {tr(lang, 'Barberos y Barberías Registradas', 'Barbeiros e Barbearias Cadastradas')}
+                {tr(lang, 'Barberos Asignados por Local', 'Barbeiros Vinculados por Unidade')}
               </h2>
               <span className="text-xs font-mono font-bold text-[#132B54] bg-[#EEF3FA] px-3 py-1.5 rounded-xl">
                 {registeredShops.length} {tr(lang, 'barbería(s)', 'barbearia(s)')}
@@ -1442,16 +1740,27 @@ export default function AdminApp({
               >
                 <h3 className="text-sm font-bold text-[#132B54] inline-flex items-center gap-2">
                   <UserPlus className="w-4 h-4 text-[#C82333]" />
-                  {tr(lang, 'Agregar Barbero / Local', 'Adicionar Barbeiro / Loja')}
+                  {tr(lang, 'Agregar Barbero al Local', 'Adicionar Barbeiro à Unidade')}
                 </h3>
-                <input
-                  type="text"
-                  required
-                  value={newProfShopName}
-                  onChange={(e) => setNewProfShopName(e.target.value)}
-                  placeholder={tr(lang, 'Nombre de la barbería', 'Nome da barbearia')}
+                <select
+                  value={newProfShopId}
+                  onChange={(e) => {
+                    const id = e.target.value;
+                    setNewProfShopId(id);
+                    const found = allShops.find((s) => s.shopId === id);
+                    if (found) {
+                      setNewProfShopName(found.name);
+                      setNewProfPixKey(found.pixKey);
+                    }
+                  }}
                   className="w-full min-h-[42px] px-3 text-sm bg-white border border-slate-300 rounded-xl"
-                />
+                >
+                  {allShops.map((shop) => (
+                    <option key={shop.shopId} value={shop.shopId}>
+                      {shop.name} ({shop.shopId})
+                    </option>
+                  ))}
+                </select>
                 <input
                   type="text"
                   value={newProfPixKey}
@@ -1500,6 +1809,7 @@ export default function AdminApp({
                   {tr(lang, 'Registrar Barbero', 'Cadastrar Barbeiro')}
                 </button>
               </form>
+            </div>
             </div>
           </section>
         )}

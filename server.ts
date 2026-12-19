@@ -227,55 +227,105 @@ async function startServer() {
     const deposit15 = cleanString(req.body?.deposit15, 24);
     const balance85 = cleanString(req.body?.balance85, 24);
     const dateLabel = cleanString(req.body?.dateLabel, 40);
-    const time = cleanString(req.body?.time, 10);
+    const time = cleanString(req.body?.time, 20);
     const protocol = cleanString(req.body?.protocol, 30);
     const clinicName = cleanString(req.body?.clinicName, 100) || 'Barbershopstyle';
     const customNote = cleanString(req.body?.customNote, 400);
+    const lang = req.body?.lang === 'pt-BR' ? 'pt-BR' : 'es-VE';
+    const isPt = lang === 'pt-BR';
+
+    let confirmUrl = '';
+    const rawConfirmUrl = cleanString(req.body?.confirmUrl, 400);
+    if (rawConfirmUrl) {
+      try {
+        const parsed = new URL(rawConfirmUrl);
+        if (parsed.protocol === 'https:' || parsed.protocol === 'http:') {
+          confirmUrl = parsed.toString();
+        }
+      } catch {
+        confirmUrl = '';
+      }
+    }
 
     if (patientName.length < 2 || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(patientEmail)) {
       res.status(400).json({
         delivered: false,
-        error: 'El cliente no tiene un correo electrónico válido registrado.',
+        error: isPt
+          ? 'O cliente não possui um e-mail válido cadastrado.'
+          : 'El cliente no tiene un correo electrónico válido registrado.',
       });
       return;
     }
 
-    const subject = `[${clinicName}] Recordatorio de reserva · ${dateLabel} ${time}`;
-    const textBody = [
-      `Hola ${patientName},`,
-      '',
-      `Te recordamos tu cita en ${clinicName}:`,
-      `• Servicio: ${serviceName}`,
-      `• Barbero: ${professionalName}`,
-      `• Fecha y horario: ${dateLabel} a las ${time}`,
-      `• Código: ${protocol}`,
-      totalPrice ? `• Valor total: ${totalPrice}` : '',
-      deposit15 ? `• Cuota de confirmación (15%): ${deposit15}` : '',
-      balance85 ? `• Saldo restante en local (85%): ${balance85}` : '',
-      customNote ? `\nNotas adicionales:\n${customNote}` : '',
-      '',
-      '¡Te esperamos 5 minutos antes en la barbería!',
-    ]
-      .filter(Boolean)
-      .join('\n');
+    const subject = isPt
+      ? `[${clinicName}] Lembrete 1h antes · Confirme sua presença (${dateLabel} ${time})`
+      : `[${clinicName}] Recordatorio 1h antes · Confirma tu asistencia (${dateLabel} ${time})`;
+    const textBody = isPt
+      ? [
+          `Olá ${patientName},`,
+          '',
+          `Falta cerca de 1 hora para o seu atendimento na ${clinicName}:`,
+          `• Serviço: ${serviceName}`,
+          `• Barbeiro: ${professionalName}`,
+          `• Data e horário: ${dateLabel} às ${time}`,
+          `• Código: ${protocol}`,
+          totalPrice ? `• Valor total: ${totalPrice}` : '',
+          deposit15 ? `• Reserva de 15% (paga): ${deposit15}` : '',
+          balance85 ? `• Saldo restante no local (85%): ${balance85}` : '',
+          confirmUrl ? `\nConfirme sua presença com 1 clique:\n${confirmUrl}` : '',
+          customNote ? `\nObservações:\n${customNote}` : '',
+          '',
+          'Atenção: o não comparecimento ao horário marcado implica a perda do valor de 15% pago pela reserva (agendamento abandonado).',
+        ]
+          .filter(Boolean)
+          .join('\n')
+      : [
+          `Hola ${patientName},`,
+          '',
+          `Falta aproximadamente 1 hora para tu cita en ${clinicName}:`,
+          `• Servicio: ${serviceName}`,
+          `• Barbero: ${professionalName}`,
+          `• Fecha y horario: ${dateLabel} a las ${time}`,
+          `• Código: ${protocol}`,
+          totalPrice ? `• Valor total: ${totalPrice}` : '',
+          deposit15 ? `• Cuota de confirmación (15%): ${deposit15}` : '',
+          balance85 ? `• Saldo restante en local (85%): ${balance85}` : '',
+          confirmUrl ? `\nConfirma tu asistencia con 1 clic:\n${confirmUrl}` : '',
+          customNote ? `\nNotas adicionales:\n${customNote}` : '',
+          '',
+          'Importante: la no comparecencia al horario marcado implica la pérdida del 15% abonado por la reserva (agendamiento abandonado).',
+        ]
+          .filter(Boolean)
+          .join('\n');
+
+    const ctaHtml = confirmUrl
+      ? `<div style="margin:20px 0;text-align:center;">
+           <a href="${escapeHtml(confirmUrl)}" style="display:inline-block;background:#C82333;color:#ffffff;text-decoration:none;font-weight:bold;padding:12px 24px;border-radius:10px;font-size:14px;">
+             ${isPt ? 'Confirmar presença agora' : 'Confirmar asistencia ahora'}
+           </a>
+         </div>`
+      : '';
 
     const htmlBody = `
       <div style="font-family:Arial,sans-serif;max-width:560px;margin:0 auto;border:1px solid #cbd5e1;border-radius:12px;overflow:hidden;">
         <div style="background:#132B54;color:#ffffff;padding:20px 24px;border-bottom:4px solid #C82333;">
-          <h2 style="margin:0;font-size:18px;">${escapeHtml(clinicName)} · Recordatorio de Reserva</h2>
+          <h2 style="margin:0;font-size:18px;">${escapeHtml(clinicName)} · ${isPt ? 'Lembrete 1h Antes' : 'Recordatorio 1h Antes'}</h2>
         </div>
         <div style="padding:20px 24px;color:#0F1D3A;font-size:14px;line-height:1.6;">
-          <p style="margin-top:0;">Hola <strong>${escapeHtml(patientName)}</strong>, te recordamos tu próxima cita en barbería:</p>
+          <p style="margin-top:0;">${isPt ? `Olá <strong>${escapeHtml(patientName)}</strong>, falta cerca de 1 hora para o seu horário na barbearia:` : `Hola <strong>${escapeHtml(patientName)}</strong>, falta aproximadamente 1 hora para tu cita en la barbería:`}</p>
           <table style="width:100%;border-collapse:collapse;margin:14px 0;">
-            <tr><td style="padding:6px 0;color:#475569;width:150px;">Servicio:</td><td style="padding:6px 0;font-weight:bold;">${escapeHtml(serviceName)}</td></tr>
-            <tr><td style="padding:6px 0;color:#475569;">Barbero:</td><td style="padding:6px 0;font-weight:bold;">${escapeHtml(professionalName)}</td></tr>
-            <tr><td style="padding:6px 0;color:#475569;">Fecha y horario:</td><td style="padding:6px 0;font-weight:bold;">${escapeHtml(dateLabel)} · ${escapeHtml(time)}</td></tr>
-            <tr><td style="padding:6px 0;color:#475569;">Código:</td><td style="padding:6px 0;font-family:monospace;">${escapeHtml(protocol)}</td></tr>
-            ${deposit15 ? `<tr><td style="padding:6px 0;color:#475569;">Reserva (15%):</td><td style="padding:6px 0;font-family:monospace;font-weight:bold;color:#C82333;">${escapeHtml(deposit15)}</td></tr>` : ''}
-            ${balance85 ? `<tr><td style="padding:6px 0;color:#475569;">Restante en local (85%):</td><td style="padding:6px 0;font-family:monospace;font-weight:bold;">${escapeHtml(balance85)}</td></tr>` : ''}
+            <tr><td style="padding:6px 0;color:#475569;width:165px;">${isPt ? 'Serviço:' : 'Servicio:'}</td><td style="padding:6px 0;font-weight:bold;">${escapeHtml(serviceName)}</td></tr>
+            <tr><td style="padding:6px 0;color:#475569;">${isPt ? 'Barbeiro:' : 'Barbero:'}</td><td style="padding:6px 0;font-weight:bold;">${escapeHtml(professionalName)}</td></tr>
+            <tr><td style="padding:6px 0;color:#475569;">${isPt ? 'Data e horário:' : 'Fecha y horario:'}</td><td style="padding:6px 0;font-weight:bold;">${escapeHtml(dateLabel)} · ${escapeHtml(time)}</td></tr>
+            <tr><td style="padding:6px 0;color:#475569;">${isPt ? 'Código:' : 'Código:'}</td><td style="padding:6px 0;font-family:monospace;">${escapeHtml(protocol)}</td></tr>
+            ${deposit15 ? `<tr><td style="padding:6px 0;color:#475569;">${isPt ? 'Reserva (15%):' : 'Reserva (15%):'}</td><td style="padding:6px 0;font-family:monospace;font-weight:bold;color:#C82333;">${escapeHtml(deposit15)}</td></tr>` : ''}
+            ${balance85 ? `<tr><td style="padding:6px 0;color:#475569;">${isPt ? 'Restante no local (85%):' : 'Restante en local (85%):'}</td><td style="padding:6px 0;font-family:monospace;font-weight:bold;">${escapeHtml(balance85)}</td></tr>` : ''}
           </table>
+          ${ctaHtml}
           ${customNote ? `<p style="padding:12px;background:#F6F8FC;border-radius:8px;color:#334155;font-size:13px;">${escapeHtml(customNote)}</p>` : ''}
-          <p style="margin-bottom:0;color:#64748B;font-size:12px;">Confirma tu asistencia 1 hora antes. La no comparecencia implica la pérdida del 15% abonado.</p>
+          <div style="margin-top:14px;padding:12px;background:#FEF2F2;border:1px solid #FECACA;border-radius:8px;color:#991B1B;font-size:12px;">
+            ${isPt ? '<strong>Atenção:</strong> confirme sua presença 1 hora antes. O não comparecimento ao horário marcado implica a <strong>perda do valor de 15% pago</strong> (agendamento abandonado).' : '<strong>Importante:</strong> confirma tu asistencia 1 hora antes. La no comparecencia implica la <strong>pérdida del 15% abonado</strong> (agendamiento abandonado).'}
+          </div>
         </div>
       </div>
     `;
@@ -364,6 +414,19 @@ async function startServer() {
     app.use(vite.middlewares);
   } else {
     const distDir = path.resolve(__dirname, 'dist');
+    app.use((_req, res, next) => {
+      res.setHeader('X-Content-Type-Options', 'nosniff');
+      res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
+      res.setHeader('X-Frame-Options', 'SAMEORIGIN');
+      next();
+    });
+    app.use(
+      '/assets',
+      express.static(path.join(distDir, 'assets'), {
+        maxAge: '365d',
+        immutable: true,
+      }),
+    );
     app.use(express.static(distDir));
     app.get('*', (_req, res) => {
       const indexFile = path.join(distDir, 'index.html');

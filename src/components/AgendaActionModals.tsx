@@ -63,6 +63,7 @@ interface ManualAppointmentModalProps {
   professionals: Professional[];
   services: BarberService[];
   openingHours?: string;
+  shopId?: string;
   shopName?: string;
   lang: AppLanguage;
   region: RegionCode;
@@ -78,6 +79,7 @@ export function ManualAppointmentModal({
   professionals,
   services,
   openingHours,
+  shopId,
   shopName,
   lang,
   region,
@@ -216,6 +218,7 @@ export function ManualAppointmentModal({
         professional: selectedProf,
         service: selectedService,
         currency,
+        shopId: selectedProf.shopId || shopId || 'default',
         shopName,
         date,
         time,
@@ -862,6 +865,7 @@ export function RescheduleAppointmentModal({
 
 interface BlockScheduleModalProps {
   staffUid: string;
+  shopId?: string;
   professionals: Professional[];
   blockedSlots: BookedSlot[];
   openingHours?: string;
@@ -872,6 +876,7 @@ interface BlockScheduleModalProps {
 
 export function BlockScheduleModal({
   staffUid,
+  shopId,
   professionals,
   blockedSlots,
   openingHours,
@@ -960,6 +965,7 @@ export function BlockScheduleModal({
       const { blockedCount, skippedReserved } = await blockScheduleSlots({
         staffUid,
         professionalId: selectedProf.id,
+        shopId: selectedProf.shopId || shopId || 'default',
         dates,
         times,
         reason,

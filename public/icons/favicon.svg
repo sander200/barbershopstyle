@@ -1,0 +1,19 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" fill="none">
+  <defs>
+    <clipPath id="pole">
+      <rect x="24" y="16" width="16" height="32" rx="2.5" />
+    </clipPath>
+  </defs>
+  <rect width="64" height="64" rx="16" fill="#132B54" />
+  <circle cx="32" cy="32" r="25" fill="#0E2144" stroke="#FFFFFF" stroke-width="2.5" />
+  <circle cx="32" cy="32" r="21" stroke="#C82333" stroke-width="1.6" />
+  <rect x="24" y="16" width="16" height="32" rx="2.5" fill="#FFFFFF" stroke="#FFFFFF" stroke-width="1.5" />
+  <g clip-path="url(#pole)">
+    <path d="M18 24L46 11V17L18 30V24Z" fill="#C82333" />
+    <path d="M18 34L46 21V27L18 40V34Z" fill="#132B54" />
+    <path d="M18 44L46 31V37L18 50V44Z" fill="#C82333" />
+    <path d="M18 14L42 3V9L18 20V14Z" fill="#132B54" />
+  </g>
+  <rect x="22" y="14" width="20" height="3.2" rx="1.6" fill="#E2E8F0" />
+  <rect x="22" y="46.8" width="20" height="3.2" rx="1.6" fill="#E2E8F0" />
+</svg>

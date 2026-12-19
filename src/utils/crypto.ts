@@ -1,7 +1,8 @@
-import { BARBER_SERVICES } from '../data/defaults';
+import { BARBER_SERVICES, DEFAULT_SHOP_ID } from '../data/defaults';
 import type {
   Appointment,
   BarberService,
+  Barbershop,
   BarbershopProfile,
   ClinicSettings,
   Professional,
@@ -223,44 +224,138 @@ export function parseProfessionalShopMeta(
   return { shopName, pixKey, cleanBio };
 }
 
+export function barbershopToRegionalConfig(
+  shop: Pick<BarbershopProfile, 'regionMode' | 'pricesBRL' | 'pricesUSD' | 'pixKey'>,
+): RegionalShopConfig {
+  return {
+    mode: shop.regionMode || 'auto',
+    pricesBRL: { ...shop.pricesBRL },
+    pricesUSD: { ...shop.pricesUSD },
+    pixKey: shop.pixKey || '',
+  };
+}
+
+export function barbershopToClinicSettings(
+  shop: BarbershopProfile,
+  fallback: ClinicSettings,
+): ClinicSettings {
+  return {
+    clinicName: shop.shopName || fallback.clinicName,
+    tagline: shop.tagline || fallback.tagline,
+    address: shop.address || fallback.address,
+    city: shop.city || fallback.city,
+    openingHours: shop.openingHours || fallback.openingHours,
+    receptionWhatsapp: shop.receptionWhatsapp || fallback.receptionWhatsapp,
+    whatsappDefaultMessage: shop.whatsappDefaultMessage || fallback.whatsappDefaultMessage,
+    telemedicineInstructions: shop.paymentInstructions || fallback.telemedicineInstructions,
+    zoomMeetingUrl: fallback.zoomMeetingUrl,
+  };
+}
+
 export function getRegisteredBarbershops(
   professionals: Professional[],
   clinicSettings: ClinicSettings,
   regionalConfig: RegionalShopConfig,
+  firestoreShops: Barbershop[] = [],
 ): BarbershopProfile[] {
-  const defaultShop = (clinicSettings.clinicName || 'Barbershopstyle').trim();
+  const defaultShopName = (clinicSettings.clinicName || 'Barbershopstyle').trim();
   const defaultPix = (regionalConfig.pixKey || '').trim();
-  const map = new Map<string, BarbershopProfile>();
+  const mapById = new Map<string, BarbershopProfile>();
+  const idBySlug = new Map<string, string>();
 
-  // Always include the primary configured barbershop
-  const primarySlug = normalizeShopSlug(defaultShop);
-  map.set(primarySlug, {
-    shopName: defaultShop,
-    slug: primarySlug,
-    pixKey: defaultPix,
-    barbers: [],
-  });
+  // 1. Seed from real Firestore `barbershops/{shopId}` tenant documents first
+  for (const shop of firestoreShops) {
+    if (shop.active === false) continue;
+    const shopId = shop.shopId || DEFAULT_SHOP_ID;
+    const slug = shop.slug || normalizeShopSlug(shop.name);
+    const profile: BarbershopProfile = {
+      shopId,
+      shopName: shop.name || defaultShopName,
+      slug,
+      tagline: shop.tagline || clinicSettings.tagline,
+      address: shop.address || clinicSettings.address,
+      city: shop.city || clinicSettings.city,
+      openingHours: shop.openingHours || clinicSettings.openingHours,
+      receptionWhatsapp: shop.receptionWhatsapp || clinicSettings.receptionWhatsapp,
+      whatsappDefaultMessage: shop.whatsappDefaultMessage || clinicSettings.whatsappDefaultMessage,
+      paymentInstructions: shop.paymentInstructions || clinicSettings.telemedicineInstructions,
+      pixKey: (shop.pixKey || defaultPix).trim(),
+      regionMode: shop.regionMode || regionalConfig.mode,
+      pricesBRL: { ...regionalConfig.pricesBRL, ...(shop.pricesBRL || {}) },
+      pricesUSD: { ...regionalConfig.pricesUSD, ...(shop.pricesUSD || {}) },
+      active: true,
+      barbers: [],
+    };
+    mapById.set(shopId, profile);
+    idBySlug.set(slug, shopId);
+  }
 
+  // Ensure primary default shop always exists as fallback
+  if (mapById.size === 0) {
+    const primarySlug = normalizeShopSlug(defaultShopName);
+    mapById.set(DEFAULT_SHOP_ID, {
+      shopId: DEFAULT_SHOP_ID,
+      shopName: defaultShopName,
+      slug: primarySlug,
+      tagline: clinicSettings.tagline,
+      address: clinicSettings.address,
+      city: clinicSettings.city,
+      openingHours: clinicSettings.openingHours,
+      receptionWhatsapp: clinicSettings.receptionWhatsapp,
+      whatsappDefaultMessage: clinicSettings.whatsappDefaultMessage,
+      paymentInstructions: clinicSettings.telemedicineInstructions,
+      pixKey: defaultPix,
+      regionMode: regionalConfig.mode,
+      pricesBRL: { ...regionalConfig.pricesBRL },
+      pricesUSD: { ...regionalConfig.pricesUSD },
+      active: true,
+      barbers: [],
+    });
+    idBySlug.set(primarySlug, DEFAULT_SHOP_ID);
+  }
+
+  // 2. Attach professionals strictly by `prof.shopId` (with graceful legacy `[SHOP:...]` fallback)
   for (const prof of professionals) {
-    const meta = parseProfessionalShopMeta(prof, defaultShop, defaultPix);
-    const slug = normalizeShopSlug(meta.shopName);
-    const existing = map.get(slug);
+    const explicitShopId = prof.shopId?.trim();
+    if (explicitShopId && mapById.has(explicitShopId)) {
+      mapById.get(explicitShopId)!.barbers.push(prof);
+      continue;
+    }
+
+    const meta = parseProfessionalShopMeta(prof, defaultShopName, defaultPix);
+    const metaSlug = normalizeShopSlug(meta.shopName);
+    const resolvedId = explicitShopId || idBySlug.get(metaSlug) || DEFAULT_SHOP_ID;
+
+    const existing = mapById.get(resolvedId);
     if (existing) {
       existing.barbers.push(prof);
       if (!existing.pixKey && meta.pixKey) {
         existing.pixKey = meta.pixKey;
       }
     } else {
-      map.set(slug, {
+      mapById.set(resolvedId, {
+        shopId: resolvedId,
         shopName: meta.shopName,
-        slug,
+        slug: metaSlug,
+        tagline: clinicSettings.tagline,
+        address: clinicSettings.address,
+        city: clinicSettings.city,
+        openingHours: clinicSettings.openingHours,
+        receptionWhatsapp: clinicSettings.receptionWhatsapp,
+        whatsappDefaultMessage: clinicSettings.whatsappDefaultMessage,
+        paymentInstructions: clinicSettings.telemedicineInstructions,
         pixKey: meta.pixKey || defaultPix,
+        regionMode: regionalConfig.mode,
+        pricesBRL: { ...regionalConfig.pricesBRL },
+        pricesUSD: { ...regionalConfig.pricesUSD },
+        active: true,
         barbers: [prof],
       });
+      idBySlug.set(metaSlug, resolvedId);
     }
   }
 
-  return Array.from(map.values());
+  return Array.from(mapById.values());
 }
 
 export function getMinutesUntilAppointment(dateIso: string, timeHm: string): number {
@@ -359,6 +454,7 @@ export function extractServicePricing(
       paymentReference: appointment.triage?.medications || '',
       paymentMethod: appointment.triage?.comorbidities || '',
       shopName: parsedShop,
+      shopId: appointment.shopId || DEFAULT_SHOP_ID,
     };
   }
 
@@ -397,6 +493,7 @@ export function extractServicePricing(
     paymentReference: appointment.triage?.medications || '',
     paymentMethod: appointment.triage?.comorbidities || '',
     shopName: fallbackShopName,
+    shopId: appointment.shopId || DEFAULT_SHOP_ID,
   };
 }
 

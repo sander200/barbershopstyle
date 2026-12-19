@@ -7,9 +7,33 @@
 }
 
 @layer base {
+  :root {
+    --safe-top: env(safe-area-inset-top, 0px);
+    --safe-bottom: env(safe-area-inset-bottom, 0px);
+    --safe-left: env(safe-area-inset-left, 0px);
+    --safe-right: env(safe-area-inset-right, 0px);
+    --target-size: 24px;
+  }
+
+  @media (pointer: coarse) {
+    :root {
+      --target-size: 44px;
+    }
+  }
+
   html {
     font-family: var(--font-sans);
     scroll-behavior: smooth;
+    /* Keep keyboard-focused elements clear of sticky headers and mobile bottom navs (WCAG 2.4.11) */
+    scroll-padding-top: calc(5rem + var(--safe-top));
+    scroll-padding-bottom: calc(5.5rem + var(--safe-bottom));
+    -webkit-tap-highlight-color: transparent;
+  }
+
+  body {
+    padding-left: var(--safe-left);
+    padding-right: var(--safe-right);
+    overflow-wrap: break-word;
   }
 
   h1, h2, h3, h4 {
@@ -17,9 +41,89 @@
     text-wrap: balance;
   }
 
+  p, li {
+    text-wrap: pretty;
+  }
+
+  :where(a, code) {
+    overflow-wrap: anywhere;
+  }
+
+  img, video {
+    max-inline-size: 100%;
+    block-size: auto;
+  }
+
+  :where(button, a, input, select, textarea, [tabindex]):focus-visible {
+    outline: 2px solid #C82333;
+    outline-offset: 2px;
+  }
+
   .tabular-nums {
     font-variant-numeric: tabular-nums;
   }
+}
+
+/* Native dialog & custom modal scroll containment (prevents background page scroll chaining) */
+dialog:modal,
+[role="dialog"] {
+  overscroll-behavior: contain;
+}
+
+dialog::backdrop {
+  overflow: hidden;
+  overscroll-behavior: contain;
+}
+
+/* Skip link for keyboard & screen-reader users across all 3 areas */
+.skip-link {
+  position: fixed;
+  top: 0.75rem;
+  left: 0.75rem;
+  z-index: 100;
+  padding: 0.625rem 1rem;
+  border-radius: 0.75rem;
+  background: #132B54;
+  color: #FFFFFF;
+  font-size: 0.75rem;
+  font-weight: 700;
+  transform: translateY(-200%);
+  transition: transform 140ms ease;
+}
+
+.skip-link:focus {
+  transform: translateY(0);
+}
+
+/* Safe-area utilities for Capacitor Android/iOS & mobile web fixed bars */
+.safe-top {
+  padding-top: var(--safe-top);
+}
+
+.safe-bottom {
+  padding-bottom: max(0px, var(--safe-bottom));
+}
+
+.pb-safe-nav {
+  padding-bottom: calc(5.5rem + var(--safe-bottom));
+}
+
+/* Elevated interactive card surface */
+.bs-card-interactive {
+  transition: transform 180ms cubic-bezier(0.16, 1, 0.3, 1),
+    box-shadow 180ms cubic-bezier(0.16, 1, 0.3, 1),
+    border-color 180ms ease;
+}
+
+.bs-card-interactive:hover {
+  transform: translateY(-2px);
+  box-shadow: 0 10px 24px -10px rgba(19, 43, 84, 0.14);
+}
+
+/* Defer rendering cost of long offscreen agenda/client rows */
+.cv-auto {
+  content-visibility: auto;
+  contain-intrinsic-size: 1px 120px;
 }
 
 /* Official Barbershop Red · White · Navy Blue signature hairline stripe */

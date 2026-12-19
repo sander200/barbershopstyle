@@ -1,0 +1,45 @@
+{
+  "name": "Barbershopstyle — Agendamiento Online para Barberías",
+  "short_name": "Barbershopstyle",
+  "description": "Reserva tu corte, barba o combo en segundos con confirmación del 15%, clave PIX y recordatorio 1h antes.",
+  "start_url": "/",
+  "scope": "/",
+  "display": "standalone",
+  "orientation": "portrait-primary",
+  "background_color": "#F6F8FC",
+  "theme_color": "#132B54",
+  "lang": "es",
+  "categories": ["lifestyle", "business"],
+  "icons": [
+    {
+      "src": "/icons/favicon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any"
+    },
+    {
+      "src": "/icons/icon-192.png",
+      "sizes": "192x192",
+      "type": "image/png",
+      "purpose": "any maskable"
+    },
+    {
+      "src": "/icons/icon-512.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "any maskable"
+    }
+  ],
+  "shortcuts": [
+    {
+      "name": "Portal de Clientes",
+      "short_name": "Reservar",
+      "url": "/"
+    },
+    {
+      "name": "Área de Operador / Barbero",
+      "short_name": "Operador",
+      "url": "/#operador"
+    }
+  ]
+}
