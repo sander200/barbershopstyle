@@ -1,6 +1,9 @@
 node_modules/
 build/
 dist/
+android/
+.firebase/
+*.apk
 coverage/
 .DS_Store
 *.log

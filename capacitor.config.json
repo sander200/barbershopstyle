@@ -1,0 +1,25 @@
+{
+  "appId": "com.barbershopstyle.app",
+  "appName": "Barbershopstyle",
+  "webDir": "dist",
+  "server": {
+    "androidScheme": "https",
+    "cleartext": false
+  },
+  "android": {
+    "allowMixedContent": false,
+    "backgroundColor": "#132B54",
+    "captureInput": true,
+    "webContentsDebuggingEnabled": false
+  },
+  "plugins": {
+    "StatusBar": {
+      "style": "DARK",
+      "backgroundColor": "#132B54",
+      "overlaysWebView": false
+    },
+    "LocalNotifications": {
+      "iconColor": "#C82333"
+    }
+  }
+}

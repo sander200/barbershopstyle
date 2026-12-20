@@ -42,6 +42,7 @@
     ]
   },
   "firestore": {
+    "database": "ai-studio-barbershopstyle-eca136a4-5eaa-4a50-95a5-73dea7a74252",
     "rules": "firestore.rules"
   }
 }

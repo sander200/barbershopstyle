@@ -1,5 +1,6 @@
 {
   "projects": {
-    "default": "galvanized-style-j7jcg"
+    "default": "galvanized-style-j7jcg",
+    "web": "barbershopstyle-saas"
   }
 }

@@ -8,16 +8,26 @@ const __dirname = path.dirname(__filename);
 const rootDir = path.resolve(__dirname, '..');
 
 const args = process.argv.slice(2);
-const target = args[0] === 'admin' ? 'admin' : 'client';
+const target = args[0] === 'admin' ? 'admin' : args[0] === 'demo' ? 'demo' : 'client';
 const shouldSync = args.includes('--sync');
 
 const isAdmin = target === 'admin';
-const appId = isAdmin ? 'com.barbershopstyle.admin' : 'com.barbershopstyle.app';
-const appName = isAdmin ? 'Barbershopstyle Admin' : 'Barbershopstyle';
+const isDemo = target === 'demo';
+const appId = isAdmin
+  ? 'com.barbershopstyle.admin'
+  : isDemo
+    ? 'com.barbershopstyle.demo'
+    : 'com.barbershopstyle.app';
+const appName = isAdmin
+  ? 'Barbershopstyle Admin'
+  : isDemo
+    ? 'Barbershopstyle Demo'
+    : 'Barbershopstyle';
 
 const env = {
   ...process.env,
   VITE_ADMIN_APP: isAdmin ? 'true' : 'false',
+  VITE_DEMO_MODE: isDemo ? 'true' : 'false',
   CAP_APP_TARGET: target,
 };
 
@@ -35,10 +45,45 @@ function runBin(bin, binArgs) {
   }
 }
 
+function writeCapacitorConfig() {
+  const capConfig = {
+    appId,
+    appName,
+    webDir: 'dist',
+    server: {
+      androidScheme: 'https',
+      cleartext: false,
+    },
+    android: {
+      allowMixedContent: false,
+      backgroundColor: '#132B54',
+      captureInput: true,
+      webContentsDebuggingEnabled: false,
+    },
+    plugins: {
+      StatusBar: {
+        style: 'DARK',
+        backgroundColor: '#132B54',
+        overlaysWebView: false,
+      },
+      LocalNotifications: {
+        iconColor: '#C82333',
+      },
+    },
+  };
+  fs.writeFileSync(
+    path.join(rootDir, 'capacitor.config.json'),
+    `${JSON.stringify(capConfig, null, 2)}\n`,
+    'utf8',
+  );
+}
+
 console.log(`[Barbershopstyle] Building target="${target}" (${appId} · VITE_ADMIN_APP=${env.VITE_ADMIN_APP})`);
 runBin('vite', ['build']);
 
 if (shouldSync) {
+  writeCapacitorConfig();
+
   const androidDir = path.join(rootDir, 'android');
   if (!fs.existsSync(androidDir)) {
     console.log('[Barbershopstyle] Adding Android platform with Capacitor...');
