@@ -15,5 +15,6 @@ COPY package*.json ./
 RUN npm ci --omit=dev --no-audit --no-fund
 COPY --from=builder /app/dist ./dist
 COPY server.ts firebase-applet-config.json ./
+COPY server ./server
 EXPOSE 8080
 CMD ["npx", "tsx", "server.ts"]

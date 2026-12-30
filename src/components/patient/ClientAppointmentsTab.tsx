@@ -8,6 +8,7 @@ import {
   LogOut,
   MessageCircle,
   Printer,
+  QrCode,
   User as UserIcon,
 } from 'lucide-react';
 import {
@@ -52,6 +53,7 @@ export interface ClientAppointmentsTabProps {
   onSignOut: () => Promise<void>;
   onConfirmAttendance: (appt: Appointment) => Promise<void>;
   onOpenProofModal: (appt: Appointment, currentRef: string, currentMethod: string) => void;
+  onOpenAsaasPix?: (appt: Appointment) => void;
   onOpenDocument: (appt: Appointment) => void;
   onRequestCancel: (appointmentId: string) => void;
   onConfirmCancel: (appt: Appointment) => Promise<void>;
@@ -78,6 +80,7 @@ export function ClientAppointmentsTab({
   onSignOut,
   onConfirmAttendance,
   onOpenProofModal,
+  onOpenAsaasPix,
   onOpenDocument,
   onRequestCancel,
   onConfirmCancel,
@@ -299,6 +302,17 @@ export function ClientAppointmentsTab({
                           {confirmingAttendanceId === appt.id
                             ? tr(lang, 'Confirmando...', 'Confirmando...')
                             : tr(lang, 'Confirmar asistencia', 'Confirmar presença')}
+                        </button>
+                      )}
+
+                      {pending && cur === 'BRL' && onOpenAsaasPix && (
+                        <button
+                          type="button"
+                          onClick={() => onOpenAsaasPix(appt)}
+                          className="min-h-[44px] px-3.5 rounded-xl bg-[#132B54] hover:bg-[#1B3B73] text-white text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer"
+                        >
+                          <QrCode className="w-3.5 h-3.5 text-[#FF6B78]" />
+                          {tr(lang, 'Pagar 15% PIX (Asaas)', 'Pagar 15% PIX (Asaas)')}
                         </button>
                       )}
 

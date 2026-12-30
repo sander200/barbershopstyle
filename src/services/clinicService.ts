@@ -2103,3 +2103,85 @@ export async function updateTokenRequestStatus(
     handleFirestoreError(err, OperationType.UPDATE, path);
   }
 }
+
+export interface AsaasChargeResponse {
+  ok: boolean;
+  code?: string;
+  error?: string;
+  environment?: 'sandbox' | 'production' | 'none';
+  paymentId?: string;
+  status?: string;
+  value?: number;
+  dueDate?: string;
+  invoiceUrl?: string;
+  pixCopyPaste?: string;
+  pixQrCodeBase64?: string;
+  pixExpirationDate?: string;
+}
+
+export async function createAsaasDepositCharge(params: {
+  appointmentId: string;
+  protocol: string;
+  shopName: string;
+  serviceName: string;
+  customerName: string;
+  customerEmail: string;
+  customerPhone?: string;
+  customerCpfCnpj: string;
+  deposit15Brl: number;
+  dueDate?: string;
+}): Promise<AsaasChargeResponse> {
+  try {
+    const headers = await buildApiHeaders();
+    const apiBase = resolveApiBaseUrl();
+    const resp = await fetch(`${apiBase}/api/payments/asaas/create-deposit`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify(params),
+    });
+    const data = (await resp.json().catch(() => null)) as AsaasChargeResponse | null;
+    if (!data) {
+      return { ok: false, code: 'INVALID_RESPONSE', error: 'Resposta inválida do servidor.' };
+    }
+    return data;
+  } catch {
+    return {
+      ok: false,
+      code: 'NETWORK_ERROR',
+      error: 'Não foi possível conectar ao serviço de cobrança Asaas.',
+    };
+  }
+}
+
+export async function checkAsaasPaymentStatus(paymentId: string): Promise<{
+  ok: boolean;
+  status?: string;
+  paid?: boolean;
+  invoiceUrl?: string;
+}> {
+  try {
+    const headers = await buildApiHeaders();
+    const apiBase = resolveApiBaseUrl();
+    const resp = await fetch(
+      `${apiBase}/api/payments/asaas/status/${encodeURIComponent(paymentId)}`,
+      {
+        method: 'GET',
+        headers,
+      },
+    );
+    const data = (await resp.json().catch(() => null)) as {
+      ok?: boolean;
+      status?: string;
+      paid?: boolean;
+      invoiceUrl?: string;
+    } | null;
+    return {
+      ok: Boolean(data?.ok),
+      status: data?.status,
+      paid: Boolean(data?.paid),
+      invoiceUrl: data?.invoiceUrl,
+    };
+  } catch {
+    return { ok: false };
+  }
+}

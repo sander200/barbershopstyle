@@ -78,6 +78,7 @@ import { AvatarImage } from './AvatarImage';
 import { ClinicalDocumentModal } from './ClinicalDocumentModal';
 import { BarbershopLogo } from './MedicareLogo';
 import { PatientAuthModal } from './PatientAuthModal';
+import { AsaasPixModal } from './patient/AsaasPixModal';
 import { ClientAppointmentsTab } from './patient/ClientAppointmentsTab';
 import { ClientReminderBanner } from './patient/ClientReminderBanner';
 import { MobileBottomNav, type ClientTab } from './patient/MobileBottomNav';
@@ -186,6 +187,7 @@ export function PatientPortal({
   const [myAppointments, setMyAppointments] = useState<Appointment[]>([]);
   const [loadingAppointments, setLoadingAppointments] = useState(false);
   const [proofModalAppt, setProofModalAppt] = useState<Appointment | null>(null);
+  const [asaasModalAppt, setAsaasModalAppt] = useState<Appointment | null>(null);
   const [proofRefDraft, setProofRefDraft] = useState('');
   const [proofMethodDraft, setProofMethodDraft] = useState(() => paymentMethods[0] || '');
   const [savingProof, setSavingProof] = useState(false);
@@ -1730,11 +1732,11 @@ export function PatientPortal({
                       maxLength={LIMITS.medications}
                       value={paymentReference}
                       onChange={(e) => setPaymentReference(e.target.value)}
-                      placeholder={
-                        region === 'BR'
-                          ? 'Ex.: PIX #492810 (ou envie depois no WhatsApp)'
-                          : 'Ej.: Ref #492810 (o envíalo luego por WhatsApp)'
-                      }
+                      placeholder={tr(
+                        lang,
+                        'Ej.: Ref #492810 (o envíalo luego por WhatsApp)',
+                        'Ex.: PIX #492810 (ou envie depois no WhatsApp)',
+                      )}
                       className="w-full min-h-[44px] px-3.5 text-sm font-mono border border-slate-300 rounded-xl focus:outline-none focus:border-[#C82333]"
                     />
                   </div>
@@ -1829,6 +1831,7 @@ export function PatientPortal({
               setProofRefDraft(currentRef);
               setProofMethodDraft(currentMethod);
             }}
+            onOpenAsaasPix={(appt) => setAsaasModalAppt(appt)}
             onOpenDocument={(appt) => setDocumentAppointment(appt)}
             onRequestCancel={(id) => setConfirmCancelId(id)}
             onConfirmCancel={handleCancelAppointment}
@@ -1873,6 +1876,19 @@ export function PatientPortal({
 
       {/* Mobile Bottom Nav */}
       <MobileBottomNav activeTab={activeTab} lang={lang} onSelectTab={setActiveTab} />
+
+      {/* Automated Asaas PIX 15% Charge Modal (Brasil / BRL) */}
+      {asaasModalAppt && (
+        <AsaasPixModal
+          appointment={asaasModalAppt}
+          shopName={activeShop.shopName || clinicSettings.clinicName}
+          fallbackPixKey={pixKey}
+          lang={lang}
+          currency={currency}
+          onClose={() => setAsaasModalAppt(null)}
+          onNotify={onNotify}
+        />
+      )}
 
       {/* Register 15% Payment Proof Modal */}
       {proofModalAppt && (
