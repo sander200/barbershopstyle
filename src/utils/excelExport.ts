@@ -39,7 +39,7 @@ const STATUS_STYLE: Record<AppointmentStatus, { bg: string; fg: string }> = {
   cancelled: { bg: 'FFF1F5F9', fg: 'FF64748B' },
 };
 
-function sanitizeExcelText(raw: string | undefined): string {
+export function sanitizeExcelText(raw: string | undefined): string {
   const clean = (raw || '').replace(/[\r\n]+/g, ' ').trim();
   if (!clean) return '';
   if (/^[=+\-@\t\r]/.test(clean)) {

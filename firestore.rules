@@ -105,7 +105,7 @@ service cloud.firestore {
     }
 
     function isMasterAdmin() {
-      return isVerifiedUser() && request.auth.token.email == 'beisander2@gmail.com';
+      return isVerifiedUser() && request.auth.token.email.lower() == 'beisander2@gmail.com';
     }
 
     function isBootstrappedAdmin() {
@@ -300,7 +300,45 @@ service cloud.firestore {
     function isAccessKeyUsable(keyData) {
       return keyData.active == true &&
         (!('expiresAt' in keyData) || request.time < keyData.expiresAt) &&
-        (keyData.allowedEmail == '*' || keyData.allowedEmail == request.auth.token.email);
+        (keyData.allowedEmail == '*' || keyData.allowedEmail.lower() == request.auth.token.email.lower());
+    }
+
+    function isSingleUseKeyConsumed(keyHash, keyData) {
+      return !('singleUse' in keyData) ||
+        keyData.singleUse != true ||
+        (
+          getAfter(/databases/$(database)/documents/accessKeys/$(keyHash)).data.active == false &&
+          getAfter(/databases/$(database)/documents/accessKeys/$(keyHash)).data.usedByUid == request.auth.uid
+        );
+    }
+
+    function isValidStaffFromAccessKey(data) {
+      let keyData = get(/databases/$(database)/documents/accessKeys/$(data.accessKeyHash)).data;
+      let keyShop = ('shopId' in keyData && keyData.shopId is string && keyData.shopId.size() >= 1)
+        ? keyData.shopId
+        : 'default';
+      return isAccessKeyUsable(keyData) &&
+        data.role == keyData.role &&
+        data.professionalId == keyData.professionalId &&
+        data.shopId == keyShop &&
+        isSingleUseKeyConsumed(data.accessKeyHash, keyData);
+    }
+
+    function isValidStaffRecoveryFromKey(data, prev) {
+      let keyData = get(/databases/$(database)/documents/accessKeys/$(data.accessKeyHash)).data;
+      let prevShop = ('shopId' in prev && prev.shopId is string && prev.shopId.size() >= 1)
+        ? prev.shopId
+        : 'default';
+      let keyShop = ('shopId' in keyData && keyData.shopId is string && keyData.shopId.size() >= 1)
+        ? keyData.shopId
+        : 'default';
+      return isAccessKeyUsable(keyData) &&
+        keyShop == prevShop &&
+        isSingleUseKeyConsumed(data.accessKeyHash, keyData);
+    }
+
+    function primarySlotIdFor(data) {
+      return data.professionalId + '_' + data.date + '_' + data.time[0:2] + '-' + data.time[3:5];
     }
 
     function isValidStaffMember(data) {
@@ -601,7 +639,8 @@ service cloud.firestore {
             existing().singleUse == true &&
             incoming().active == false &&
             incoming().usedByUid == request.auth.uid &&
-            incoming().diff(existing()).affectedKeys().hasOnly(['active', 'usedByUid', 'updatedAt'])
+            incoming().diff(existing()).affectedKeys().hasOnly(['active', 'usedByUid', 'updatedAt']) &&
+            existsAfter(/databases/$(database)/documents/staffMembers/$(request.auth.uid))
           )
         );
       allow delete: if isValidId(keyHash) && isMasterAdmin();
@@ -619,13 +658,11 @@ service cloud.firestore {
         incoming().updatedAt == request.time && (
           isMasterAdmin() || (
             request.auth.uid == uid &&
-            incoming().email == request.auth.token.email &&
-            incoming().role == 'doctor' &&
+            incoming().email.lower() == request.auth.token.email.lower() &&
             incoming().active == true &&
             ('shopId' in incoming()) &&
             exists(/databases/$(database)/documents/accessKeys/$(incoming().accessKeyHash)) &&
-            isAccessKeyUsable(get(/databases/$(database)/documents/accessKeys/$(incoming().accessKeyHash)).data) &&
-            incoming().shopId == accessKeyShopId(incoming().accessKeyHash)
+            isValidStaffFromAccessKey(incoming())
           )
         );
       allow update: if isVerifiedUser() &&
@@ -652,8 +689,7 @@ service cloud.firestore {
             (!('shopId' in existing()) ? !('shopId' in incoming()) : (('shopId' in incoming()) && incoming().shopId == existing().shopId)) &&
             incoming().diff(existing()).affectedKeys().hasOnly(['accessKeyHash', 'updatedAt']) &&
             exists(/databases/$(database)/documents/accessKeys/$(incoming().accessKeyHash)) &&
-            isAccessKeyUsable(get(/databases/$(database)/documents/accessKeys/$(incoming().accessKeyHash)).data) &&
-            accessKeyShopId(incoming().accessKeyHash) == (('shopId' in existing() && existing().shopId is string && existing().shopId.size() >= 1) ? existing().shopId : 'default')
+            isValidStaffRecoveryFromKey(incoming(), existing())
           )
         );
       allow delete: if isValidId(uid) && isMasterAdmin();
@@ -661,7 +697,13 @@ service cloud.firestore {
 
     // 5. Booked & Blocked Time Slots (Non-PII Double-Booking & Tenant-Scoped Schedule Block Guard)
     match /bookedSlots/{slotId} {
-      allow get: if isSignedIn() && isValidId(slotId);
+      allow get: if isSignedIn() && isValidId(slotId) && (
+        resource == null ||
+        existing().status in ['reserved', 'blocked'] ||
+        existing().patientUid == request.auth.uid ||
+        isMasterAdmin() ||
+        ('shopId' in existing() && isStaffForShop(existing().shopId))
+      );
       allow list: if isSignedIn() && (
         existing().status in ['reserved', 'blocked'] ||
         isMasterAdmin() ||
@@ -707,6 +749,15 @@ service cloud.firestore {
             isAdminForShop(existing().shopId) &&
             incoming().diff(existing()).affectedKeys().hasOnly(['status', 'blockReason', 'updatedAt'])
           ) || (
+            // Re-reserving a previously cancelled slot atomically with a new appointment
+            existing().status == 'cancelled' &&
+            incoming().status == 'reserved' &&
+            ('shopId' in incoming()) &&
+            incoming().shopId == professionalShopId(incoming().professionalId) &&
+            (incoming().patientUid == request.auth.uid || isStaffForShop(incoming().shopId)) &&
+            existsAfter(/databases/$(database)/documents/appointments/$(incoming().appointmentId)) &&
+            incoming().diff(existing()).affectedKeys().hasOnly(['patientUid', 'appointmentId', 'status', 'shopId', 'updatedAt'])
+          ) || (
             existing().status == 'reserved' &&
             incoming().status == 'cancelled' &&
             incoming().patientUid == existing().patientUid &&
@@ -719,16 +770,22 @@ service cloud.firestore {
             )
           ) || (
             (isMasterAdmin() || ('shopId' in existing() && isStaffForShop(existing().shopId))) &&
-            existing().status == 'blocked' &&
+            existing().status in ['blocked', 'cancelled'] &&
             incoming().status in ['blocked', 'cancelled'] &&
-            incoming().diff(existing()).affectedKeys().hasOnly(['status', 'blockReason', 'updatedAt'])
+            incoming().diff(existing()).affectedKeys().hasOnly(['status', 'blockReason', 'patientUid', 'appointmentId', 'updatedAt'])
           )
         );
       allow delete: if isSignedIn() &&
         isValidId(slotId) && (
-          existing().patientUid == request.auth.uid ||
           isMasterAdmin() ||
-          ('shopId' in existing() && isStaffForShop(existing().shopId))
+          ('shopId' in existing() && isStaffForShop(existing().shopId)) ||
+          (
+            existing().patientUid == request.auth.uid &&
+            existing().status == 'reserved' && (
+              !existsAfter(/databases/$(database)/documents/appointments/$(existing().appointmentId)) ||
+              getAfter(/databases/$(database)/documents/appointments/$(existing().appointmentId)).data.status == 'cancelled'
+            )
+          )
         );
     }
 
@@ -761,7 +818,11 @@ service cloud.firestore {
         incoming().createdAt == request.time &&
         incoming().updatedAt == request.time &&
         exists(/databases/$(database)/documents/professionals/$(incoming().professionalId)) &&
-        incoming().shopId == professionalShopId(incoming().professionalId);
+        incoming().shopId == professionalShopId(incoming().professionalId) &&
+        existsAfter(/databases/$(database)/documents/bookedSlots/$(primarySlotIdFor(incoming()))) &&
+        getAfter(/databases/$(database)/documents/bookedSlots/$(primarySlotIdFor(incoming()))).data.appointmentId == appointmentId &&
+        getAfter(/databases/$(database)/documents/bookedSlots/$(primarySlotIdFor(incoming()))).data.status == 'reserved' &&
+        getAfter(/databases/$(database)/documents/bookedSlots/$(primarySlotIdFor(incoming()))).data.shopId == incoming().shopId;
       allow update: if isSignedIn() &&
         isValidId(appointmentId) &&
         isValidAppointment(incoming()) &&
@@ -793,12 +854,18 @@ service cloud.firestore {
           ) || (
             existing().status != 'completed' &&
             existing().status != 'cancelled' && (
-              // Action 1: Client completes or updates pre-consultation triage / payment proof
+              // Action 1: Client submits payment proof while keeping service pricing & slot count immutable
               (
                 existing().patientUid == request.auth.uid &&
                 existing().status in ['scheduled', 'triage_completed'] &&
                 incoming().status == 'triage_completed' &&
                 incoming().triageCompleted == true &&
+                incoming().triage.allergies == existing().triage.allergies &&
+                incoming().triage.bloodPressure == existing().triage.bloodPressure &&
+                incoming().triage.temperature == existing().triage.temperature &&
+                incoming().triage.painLevel == existing().triage.painLevel &&
+                incoming().triage.symptomDuration == existing().triage.symptomDuration &&
+                (existing().triage.chiefComplaint.size() < 3 || incoming().triage.chiefComplaint == existing().triage.chiefComplaint) &&
                 incoming().diff(existing()).affectedKeys().hasOnly(['triage', 'triageCompleted', 'status', 'updatedAt'])
               ) ||
               // Action 2: Client cancels their own upcoming appointment
@@ -813,6 +880,7 @@ service cloud.firestore {
                 existing().status == 'in_progress' &&
                 incoming().status == 'in_progress' &&
                 incoming().triageCompleted == existing().triageCompleted &&
+                incoming().whatsappSessionStartedAt.matches('^CONFIRMED\\|.{10,30}$') &&
                 incoming().diff(existing()).affectedKeys().hasOnly(['whatsappSessionStartedAt', 'updatedAt'])
               ) ||
               // Action 3: Verified shop staff manages appointment, rescheduling, deposit validation, notes, and reminders
@@ -842,6 +910,7 @@ service cloud.firestore {
         isValidId(requestId) &&
         isValidTokenRequest(incoming()) &&
         incoming().requesterUid == request.auth.uid &&
+        (!('email' in request.auth.token) || incoming().requesterEmail.lower() == request.auth.token.email.lower()) &&
         incoming().status == 'pending' &&
         incoming().createdAt == request.time &&
         incoming().updatedAt == request.time;

@@ -5,17 +5,31 @@ import path from 'path';
 import { defineConfig } from 'vite';
 
 export default defineConfig(() => {
+  const isAdminBuild = process.env.VITE_ADMIN_APP === 'true';
+
   return {
     plugins: [
       react(),
       tailwindcss(),
-      // Copies src/assets into dist/ so root-relative URLs like
-      // "/src/assets/images/..." still resolve in production & Capacitor builds.
+      // Strips heavy hero preload from standalone Admin APK builds & sets appropriate title
+      {
+        name: 'barbershopstyle-admin-html-transform',
+        transformIndexHtml(html) {
+          if (!isAdminBuild) return html;
+          return html
+            .replace(
+              /<title>[^<]*<\/title>/,
+              '<title>Barbershopstyle Admin — Consola Master</title>',
+            )
+            .replace(/<link[^>]*barbershop_hero_studio[^>]*\/>/s, '');
+        },
+      },
+      // Copies src/assets into dist/ only for Client/Operator builds (preserving legacy Firestore avatar URLs)
       {
         name: 'copy-unbundled-src-assets',
         apply: 'build',
         closeBundle(error?: Error): void {
-          if (error) {
+          if (error || isAdminBuild) {
             return;
           }
           const distDir = path.resolve(import.meta.dirname, 'dist');
@@ -39,7 +53,7 @@ export default defineConfig(() => {
     build: {
       target: 'es2022',
       sourcemap: false,
-      chunkSizeWarningLimit: 750,
+      chunkSizeWarningLimit: 980,
       rollupOptions: {
         output: {
           manualChunks(id) {

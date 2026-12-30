@@ -78,7 +78,19 @@ function writeCapacitorConfig() {
   );
 }
 
-console.log(`[Barbershopstyle] Building target="${target}" (${appId} · VITE_ADMIN_APP=${env.VITE_ADMIN_APP})`);
+console.log(
+  `[Barbershopstyle] Building target="${target}" (${appId} · VITE_ADMIN_APP=${env.VITE_ADMIN_APP} · VITE_DEMO_MODE=${env.VITE_DEMO_MODE})`,
+);
+if (shouldSync && !env.VITE_API_BASE_URL) {
+  console.warn(
+    `[Barbershopstyle] WARNING: VITE_API_BASE_URL is not set. Native Android APK (${appId}) email endpoints (/api/*) require a hosted backend URL.`,
+  );
+}
+if (shouldSync && !isAdmin && !env.VITE_PUBLIC_APP_URL) {
+  console.warn(
+    `[Barbershopstyle] WARNING: VITE_PUBLIC_APP_URL is not set. 1-hour reminder links from Android APK will omit confirmation deep-link URLs until configured.`,
+  );
+}
 runBin('vite', ['build']);
 
 if (shouldSync) {

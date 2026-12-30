@@ -59,6 +59,7 @@ import {
   type RegionSettingMode,
   type RegionalShopConfig,
   type StaffMember,
+  type StaffRole,
   type TokenPurpose,
   type TokenRequest,
 } from '../types/clinic';
@@ -133,8 +134,8 @@ export default function AdminApp({
     user?.emailVerified && user.email?.toLowerCase() === BOOTSTRAP_ADMIN_EMAIL,
   );
 
-  // Email/Password sign-in state for Web & Android Admin APK
-  const [loginEmail, setLoginEmail] = useState(BOOTSTRAP_ADMIN_EMAIL);
+  // Email/Password sign-in state for Web & Android Admin APK (no pre-filled admin email)
+  const [loginEmail, setLoginEmail] = useState('');
   const [loginPassword, setLoginPassword] = useState('');
   const [authBusy, setAuthBusy] = useState(false);
   const [authError, setAuthError] = useState<string | null>(null);
@@ -152,6 +153,7 @@ export default function AdminApp({
   const [newKeyLabel, setNewKeyLabel] = useState('');
   const [newKeyEmail, setNewKeyEmail] = useState('');
   const [newKeyShopId, setNewKeyShopId] = useState<string>(DEFAULT_SHOP_ID);
+  const [newKeyRole, setNewKeyRole] = useState<StaffRole>('doctor');
   const [newKeyCode, setNewKeyCode] = useState(() => generateAccessKeyCode());
   const [newKeyPurpose, setNewKeyPurpose] = useState<TokenPurpose>('access');
   const [newKeyExpiresHours, setNewKeyExpiresHours] = useState<number>(168); // 7 days default
@@ -338,7 +340,7 @@ export default function AdminApp({
         rawKey: rawCode,
         label: newKeyLabel.trim(),
         allowedEmail: cleanEmail,
-        role: 'doctor',
+        role: newKeyRole,
         tokenPurpose: newKeyPurpose,
         professionalId: '',
         shopId: newKeyShopId || DEFAULT_SHOP_ID,
@@ -1222,21 +1224,40 @@ export default function AdminApp({
                   />
                 </div>
 
-                <div>
-                  <label className="block text-xs font-semibold text-slate-700 mb-1">
-                    {tr(lang, 'Barbería (aislamiento tenant) *', 'Barbearia (isolamento tenant) *')}
-                  </label>
-                  <select
-                    value={newKeyShopId}
-                    onChange={(e) => setNewKeyShopId(e.target.value)}
-                    className="w-full min-h-[42px] px-3.5 text-sm border border-slate-300 rounded-xl bg-white"
-                  >
-                    {allShops.map((shop) => (
-                      <option key={shop.shopId} value={shop.shopId}>
-                        {shop.name} ({shop.shopId})
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                  <div>
+                    <label className="block text-xs font-semibold text-slate-700 mb-1">
+                      {tr(lang, 'Barbería (aislamiento tenant) *', 'Barbearia (isolamento tenant) *')}
+                    </label>
+                    <select
+                      value={newKeyShopId}
+                      onChange={(e) => setNewKeyShopId(e.target.value)}
+                      className="w-full min-h-[44px] px-3.5 text-sm border border-slate-300 rounded-xl bg-white"
+                    >
+                      {allShops.map((shop) => (
+                        <option key={shop.shopId} value={shop.shopId}>
+                          {shop.name} ({shop.shopId})
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                  <div>
+                    <label className="block text-xs font-semibold text-slate-700 mb-1">
+                      {tr(lang, 'Perfil autorizado *', 'Perfil autorizado *')}
+                    </label>
+                    <select
+                      value={newKeyRole}
+                      onChange={(e) => setNewKeyRole(e.target.value === 'admin' ? 'admin' : 'doctor')}
+                      className="w-full min-h-[44px] px-3.5 text-sm border border-slate-300 rounded-xl bg-white"
+                    >
+                      <option value="doctor">
+                        {tr(lang, 'Barbero / Operador', 'Barbeiro / Operador')}
                       </option>
-                    ))}
-                  </select>
+                      <option value="admin">
+                        {tr(lang, 'Responsable de Barbería (Admin tienda)', 'Responsável da Barbearia (Admin loja)')}
+                      </option>
+                    </select>
+                  </div>
                 </div>
 
                 <div>

@@ -1,6 +1,6 @@
 import { initializeApp } from 'firebase/app';
 import { getAuth, GoogleAuthProvider } from 'firebase/auth';
-import { doc, getDocFromServer, getFirestore } from 'firebase/firestore';
+import { getFirestore } from 'firebase/firestore';
 import firebaseConfig from '../firebase-applet-config.json';
 
 const app = initializeApp(firebaseConfig);
@@ -20,20 +20,9 @@ export enum OperationType {
 }
 
 export interface FirestoreErrorInfo {
-  error: string;
+  code: string;
   operationType: OperationType;
-  path: string | null;
-  authInfo: {
-    userId?: string | null;
-    email?: string | null;
-    emailVerified?: boolean | null;
-    isAnonymous?: boolean | null;
-    tenantId?: string | null;
-    providerInfo?: {
-      providerId?: string | null;
-      email?: string | null;
-    }[];
-  };
+  collection: string | null;
 }
 
 export function handleFirestoreError(
@@ -41,39 +30,22 @@ export function handleFirestoreError(
   operationType: OperationType,
   path: string | null,
 ): never {
-  const user = auth.currentUser;
-  const info: FirestoreErrorInfo = {
-    error: error instanceof Error ? error.message : String(error),
+  const code =
+    typeof error === 'object' && error !== null && 'code' in error
+      ? String((error as { code?: unknown }).code || 'firestore-error')
+      : 'firestore-error';
+  const topCollection = path ? path.split('/')[0] || null : null;
+  const safeInfo: FirestoreErrorInfo = {
+    code,
     operationType,
-    path,
-    authInfo: {
-      userId: user?.uid ?? null,
-      email: user?.email ?? null,
-      emailVerified: user?.emailVerified ?? null,
-      isAnonymous: user?.isAnonymous ?? null,
-      tenantId: user?.tenantId ?? null,
-      providerInfo:
-        user?.providerData?.map((p) => ({
-          providerId: p.providerId,
-          email: p.email,
-        })) ?? [],
-    },
+    collection: topCollection,
   };
-  console.error('Firestore Error:', JSON.stringify(info));
-  throw new Error(JSON.stringify(info));
-}
 
-export async function testConnection(): Promise<boolean> {
-  try {
-    await getDocFromServer(doc(db, 'test', 'connection'));
-    return true;
-  } catch (err) {
-    if (err instanceof Error && err.message.includes('the client is offline')) {
-      console.error('Falha de conexão com o Firestore. Verifique a configuração do Firebase.');
-      return false;
-    }
-    return true;
+  if (import.meta.env.DEV) {
+    console.error('[Firestore Error]', safeInfo, error instanceof Error ? error.message : '');
+  } else {
+    console.error('[Firestore Error]', safeInfo.operationType, safeInfo.collection, safeInfo.code);
   }
-}
 
-void testConnection();
+  throw new Error(`Firestore ${safeInfo.operationType} failed (${safeInfo.code})`);
+}

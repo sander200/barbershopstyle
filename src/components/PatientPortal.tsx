@@ -78,6 +78,7 @@ import { AvatarImage } from './AvatarImage';
 import { ClinicalDocumentModal } from './ClinicalDocumentModal';
 import { BarbershopLogo } from './MedicareLogo';
 import { PatientAuthModal } from './PatientAuthModal';
+import { ClientAppointmentsTab } from './patient/ClientAppointmentsTab';
 import { ClientReminderBanner } from './patient/ClientReminderBanner';
 import { MobileBottomNav, type ClientTab } from './patient/MobileBottomNav';
 import { ServicesCatalogTab } from './patient/ServicesCatalogTab';
@@ -1097,7 +1098,7 @@ export function PatientPortal({
                             type="button"
                             disabled={!canBook}
                             onClick={() => setSelectedTime(slot)}
-                            className={`min-h-[38px] rounded-xl text-xs font-mono font-semibold tabular-nums border transition-colors cursor-pointer ${
+                            className={`min-h-[44px] rounded-xl text-xs font-mono font-semibold tabular-nums border transition-colors cursor-pointer ${
                               !canBook
                                 ? 'bg-slate-100 text-slate-400 border-slate-200 line-through cursor-not-allowed'
                                 : active
@@ -1351,7 +1352,7 @@ export function PatientPortal({
                         <button
                           type="button"
                           onClick={() => void handleCopyPix()}
-                          className="min-h-[38px] px-3.5 rounded-xl bg-[#132B54] hover:bg-[#1B3B73] text-white text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer"
+                          className="min-h-[44px] px-3.5 rounded-xl bg-[#132B54] hover:bg-[#1B3B73] text-white text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer"
                         >
                           <Copy className="w-3.5 h-3.5" />
                           {tr(lang, 'Copiar PIX', 'Copiar PIX')}
@@ -1659,7 +1660,7 @@ export function PatientPortal({
                       <button
                         type="button"
                         onClick={() => void handleCopyPix()}
-                        className="min-h-[36px] px-3 rounded-lg bg-[#132B54] hover:bg-[#1B3B73] text-white text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer"
+                        className="min-h-[44px] px-3 rounded-lg bg-[#132B54] hover:bg-[#1B3B73] text-white text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer"
                       >
                         <Copy className="w-3.5 h-3.5" />
                         {tr(lang, 'Copiar PIX', 'Copiar PIX')}
@@ -1803,300 +1804,35 @@ export function PatientPortal({
 
         {/* ==================== TAB 4: MIS CITAS (PANEL DEL CLIENTE) ==================== */}
         {activeTab === 'painel' && (
-          <div key="tab-painel" className="space-y-6 tab-panel-enter">
-            {!user ? (
-              <div className="max-w-lg mx-auto bg-white border border-slate-200 rounded-2xl p-8 text-center space-y-4">
-                <UserIcon className="w-10 h-10 text-slate-400 mx-auto" />
-                <h2 className="text-lg font-bold text-[#0F1D3A]">
-                  {tr(lang, 'Inicia sesión para ver tus citas', 'Entre para ver seus agendamentos')}
-                </h2>
-                <p className="text-xs text-slate-600 leading-relaxed">
-                  {tr(
-                    lang,
-                    'Consulta el estado de tus reservas, registra comprobantes del 15% y descarga tu comprobante en PDF.',
-                    'Acompanhe o status das suas reservas, informe comprovantes dos 15% e baixe seu comprovante em PDF.',
-                  )}
-                </p>
-                <button
-                  type="button"
-                  onClick={() => setAuthModalMode('login')}
-                  className="min-h-[46px] px-6 rounded-xl bg-[#132B54] text-white text-sm font-semibold cursor-pointer"
-                >
-                  {tr(lang, 'Ingresar a Mi Cuenta', 'Entrar na Minha Conta')}
-                </button>
-              </div>
-            ) : (
-              <>
-                <div className="bg-white border border-slate-200/90 rounded-2xl p-5 flex flex-wrap items-center justify-between gap-4">
-                  <div className="flex items-center gap-3.5">
-                    <span className="w-12 h-12 rounded-2xl bg-[#132B54] text-[#FF6B78] font-bold text-base flex items-center justify-center">
-                      {userInitials}
-                    </span>
-                    <div>
-                      <h2 className="text-base font-bold text-[#0F1D3A]">
-                        {user.displayName || userFirstName}
-                      </h2>
-                      <p className="text-xs text-slate-500">
-                        {user.email} · {upcomingAppointments.length}{' '}
-                        {upcomingAppointments.length === 1
-                          ? tr(lang, 'cita activa', 'horário ativo')
-                          : tr(lang, 'citas activas', 'horários ativos')}
-                      </p>
-                    </div>
-                  </div>
-                  <div className="flex items-center gap-2">
-                    <button
-                      type="button"
-                      onClick={() => handleContinueBooking()}
-                      className="min-h-[40px] px-4 rounded-xl bg-[#C82333] hover:bg-[#A61B29] text-white text-xs font-semibold cursor-pointer"
-                    >
-                      {tr(lang, 'Nueva reserva', 'Novo agendamento')}
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => void onSignOut()}
-                      className="min-h-[40px] px-3.5 rounded-xl border border-slate-200 hover:bg-slate-50 text-xs font-semibold text-slate-700 inline-flex items-center gap-1.5 cursor-pointer"
-                    >
-                      <LogOut className="w-3.5 h-3.5" />
-                      {tr(lang, 'Salir', 'Sair')}
-                    </button>
-                  </div>
-                </div>
-
-                {loadingAppointments ? (
-                  <div className="bg-white border border-slate-200 rounded-2xl p-8 text-center text-sm text-slate-500">
-                    {tr(lang, 'Cargando tus reservas...', 'Carregando seus agendamentos...')}
-                  </div>
-                ) : myAppointments.length === 0 ? (
-                  <div className="bg-white border border-slate-200 rounded-2xl p-10 text-center space-y-3">
-                    <Calendar className="w-9 h-9 text-slate-300 mx-auto" />
-                    <p className="text-sm font-semibold text-[#0F1D3A]">
-                      {tr(
-                        lang,
-                        'Aún no tienes reservas registradas',
-                        'Você ainda não possui agendamentos',
-                      )}
-                    </p>
-                    <p className="text-xs text-slate-500">
-                      {tr(
-                        lang,
-                        'Elige tu corte, barba o combo favorito y reserva tu silla en segundos.',
-                        'Escolha seu corte, barba ou combo favorito e agende em segundos.',
-                      )}
-                    </p>
-                    <button
-                      type="button"
-                      onClick={() => handleContinueBooking()}
-                      className="min-h-[44px] px-5 rounded-xl bg-[#132B54] text-white text-xs font-semibold cursor-pointer"
-                    >
-                      {tr(lang, 'Reservar mi primera cita', 'Agendar meu primeiro horário')}
-                    </button>
-                  </div>
-                ) : (
-                  <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-                    {myAppointments.map((appt) => {
-                      const pricing = extractServicePricing(appt, currency, activeShop.shopName);
-                      const cur = pricing.currency;
-                      const pending = isAppointmentPendingPayment(appt.status);
-                      const confirmed = isAppointmentConfirmed(appt.status);
-                      const noShow = isAppointmentNoShow(appt);
-                      const attendanceOk = isAttendanceConfirmed(appt);
-                      const slotRange = formatSlotRangeLabel(appt.time, pricing.slotsRequired);
-
-                      return (
-                        <div
-                          key={appt.id}
-                          className="bg-white border border-slate-200/90 rounded-2xl p-5 flex flex-col justify-between gap-4"
-                        >
-                          <div className="space-y-3">
-                            <div className="flex items-start justify-between gap-3">
-                              <div>
-                                <p className="text-xs font-mono text-slate-500 tabular-nums">
-                                  {appt.protocol} · {formatDatePtBr(appt.date)} · {slotRange}
-                                </p>
-                                <h3 className="text-base font-bold text-[#0F1D3A] mt-0.5">
-                                  {pricing.serviceName}
-                                </h3>
-                                <p className="text-xs text-slate-600">
-                                  {pricing.shopName ? `${pricing.shopName} · ` : ''}
-                                  {tr(lang, 'Barbero', 'Barbeiro')}: {appt.professionalName} ·{' '}
-                                  {pricing.durationMin} min
-                                </p>
-                              </div>
-                              <span
-                                className={`text-xs font-bold whitespace-nowrap ${
-                                  noShow
-                                    ? 'text-[#C82333]'
-                                    : confirmed
-                                      ? 'text-emerald-700'
-                                      : appt.status === 'cancelled'
-                                        ? 'text-red-700'
-                                        : 'text-[#C82333]'
-                                }`}
-                              >
-                                {getStatusLabel(appt.status, lang, appt)}
-                              </span>
-                            </div>
-
-                            <div className="grid grid-cols-3 gap-2 text-xs p-3 rounded-xl bg-slate-50 border border-slate-200/70">
-                              <div>
-                                <span className="block text-[10px] text-slate-500">Total</span>
-                                <span className="font-mono font-bold tabular-nums text-[#0F1D3A]">
-                                  {formatCurrency(pricing.totalPrice, cur)}
-                                </span>
-                              </div>
-                              <div>
-                                <span className="block text-[10px] text-[#991B1B]">
-                                  {tr(lang, 'Reserva 15%', 'Reserva 15%')}
-                                </span>
-                                <span className="font-mono font-bold tabular-nums text-[#C82333]">
-                                  {formatCurrency(pricing.deposit15, cur)}
-                                </span>
-                              </div>
-                              <div>
-                                <span className="block text-[10px] text-slate-500">Local 85%</span>
-                                <span className="font-mono font-bold tabular-nums text-[#0F1D3A]">
-                                  {formatCurrency(pricing.balance85, cur)}
-                                </span>
-                              </div>
-                            </div>
-
-                            {pending && appt.triageCompleted && pricing.paymentReference && (
-                              <p className="text-xs text-[#991B1B] bg-red-50 border border-red-200/80 rounded-lg px-3 py-2">
-                                {tr(
-                                  lang,
-                                  `Comprobante enviado (${pricing.paymentReference}) · En espera de validación del barbero.`,
-                                  `Comprovante enviado (${pricing.paymentReference}) · Aguardando validação do barbeiro.`,
-                                )}
-                              </p>
-                            )}
-
-                            {noShow && (
-                              <p className="text-xs text-[#991B1B] bg-red-50 border border-red-200 rounded-lg px-3 py-2 flex items-center gap-1.5">
-                                <AlertTriangle className="w-3.5 h-3.5 text-[#C82333] shrink-0" />
-                                <span>
-                                  {tr(
-                                    lang,
-                                    `No comparecencia registrada · Valor de 15% (${formatCurrency(pricing.deposit15, cur)}) retenido por agendamiento incumplido.`,
-                                    `Não comparecimento registrado · Valor de 15% (${formatCurrency(pricing.deposit15, cur)}) retido por agendamento abandonado.`,
-                                  )}
-                                </span>
-                              </p>
-                            )}
-
-                            {confirmed && attendanceOk && (
-                              <p className="text-xs text-emerald-900 bg-emerald-50 border border-emerald-200/80 rounded-lg px-3 py-2 flex items-center gap-1.5 font-semibold">
-                                <CheckCircle2 className="w-3.5 h-3.5 text-emerald-700 shrink-0" />
-                                <span>
-                                  {tr(
-                                    lang,
-                                    'Asistencia confirmada · ¡Te esperamos puntualmente!',
-                                    'Presença confirmada · Esperamos você no horário!',
-                                  )}
-                                </span>
-                              </p>
-                            )}
-
-                            {confirmed && appt.diagnosis && !attendanceOk && (
-                              <p className="text-xs text-emerald-900 bg-emerald-50 border border-emerald-200/80 rounded-lg px-3 py-2 flex items-center gap-1.5">
-                                <CheckCircle2 className="w-3.5 h-3.5 text-emerald-700 shrink-0" />
-                                <span>{appt.diagnosis}</span>
-                              </p>
-                            )}
-                          </div>
-
-                          <div className="flex flex-wrap items-center gap-2 pt-3 border-t border-slate-100">
-                            {appt.status === 'in_progress' && !attendanceOk && (
-                              <button
-                                type="button"
-                                disabled={confirmingAttendanceId === appt.id}
-                                onClick={() => void handleConfirmAttendance(appt)}
-                                className="min-h-[38px] px-3 rounded-xl bg-[#132B54] hover:bg-[#1B3B73] disabled:opacity-50 text-white text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer"
-                              >
-                                <Bell className="w-3.5 h-3.5 text-[#FF6B78]" />
-                                {confirmingAttendanceId === appt.id
-                                  ? tr(lang, 'Confirmando...', 'Confirmando...')
-                                  : tr(lang, 'Confirmar asistencia', 'Confirmar presença')}
-                              </button>
-                            )}
-
-                            {pending && (
-                              <button
-                                type="button"
-                                onClick={() => {
-                                  setProofModalAppt(appt);
-                                  setProofRefDraft(pricing.paymentReference || '');
-                                  setProofMethodDraft(pricing.paymentMethod || paymentMethods[0]);
-                                }}
-                                className="min-h-[38px] px-3 rounded-xl bg-[#C82333] hover:bg-[#A61B29] text-white text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer"
-                              >
-                                <CreditCard className="w-3.5 h-3.5" />
-                                {pricing.paymentReference
-                                  ? tr(lang, 'Actualizar comprobante', 'Atualizar comprovante')
-                                  : tr(lang, 'Registrar comprobante 15%', 'Informar comprovante 15%')}
-                              </button>
-                            )}
-
-                            {appt.status !== 'cancelled' && (
-                              <a
-                                href={buildWhatsAppUrl(
-                                  clinicSettings.receptionWhatsapp,
-                                  buildPatientConfirmationMessage(
-                                    appt,
-                                    clinicSettings.clinicName,
-                                    lang,
-                                    cur,
-                                  ),
-                                )}
-                                target="_blank"
-                                rel="noopener noreferrer"
-                                className="min-h-[38px] px-3 rounded-xl bg-[#15803D] hover:bg-[#166534] text-white text-xs font-semibold inline-flex items-center gap-1.5"
-                              >
-                                <MessageCircle className="w-3.5 h-3.5" />
-                                WhatsApp
-                              </a>
-                            )}
-
-                            <button
-                              type="button"
-                              onClick={() => setDocumentAppointment(appt)}
-                              className="min-h-[38px] px-3 rounded-xl bg-slate-100 hover:bg-slate-200 text-[#0F1D3A] text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer"
-                            >
-                              <Printer className="w-3.5 h-3.5" />
-                              PDF
-                            </button>
-
-                            {appt.status !== 'cancelled' && appt.status !== 'completed' && (
-                              confirmCancelId === appt.id ? (
-                                <button
-                                  type="button"
-                                  disabled={cancellingId === appt.id}
-                                  onClick={() => void handleCancelAppointment(appt)}
-                                  className="min-h-[38px] px-3 rounded-xl bg-red-600 text-white text-xs font-semibold cursor-pointer"
-                                >
-                                  {cancellingId === appt.id
-                                    ? tr(lang, 'Cancelando...', 'Cancelando...')
-                                    : tr(lang, 'Confirmar cancelar', 'Confirmar cancelamento')}
-                                </button>
-                              ) : (
-                                <button
-                                  type="button"
-                                  onClick={() => setConfirmCancelId(appt.id)}
-                                  className="min-h-[38px] px-3 rounded-xl text-red-700 hover:bg-red-50 text-xs font-semibold cursor-pointer ml-auto"
-                                >
-                                  {tr(lang, 'Cancelar', 'Cancelar')}
-                                </button>
-                              )
-                            )}
-                          </div>
-                        </div>
-                      );
-                    })}
-                  </div>
-                )}
-              </>
-            )}
-          </div>
+          <ClientAppointmentsTab
+            user={user}
+            userInitials={userInitials}
+            userFirstName={userFirstName}
+            myAppointments={myAppointments}
+            upcomingAppointments={upcomingAppointments}
+            loadingAppointments={loadingAppointments}
+            activeShop={activeShop}
+            clinicSettings={clinicSettings}
+            paymentMethods={paymentMethods}
+            lang={lang}
+            region={region}
+            currency={currency}
+            confirmingAttendanceId={confirmingAttendanceId}
+            confirmCancelId={confirmCancelId}
+            cancellingId={cancellingId}
+            onOpenLogin={() => setAuthModalMode('login')}
+            onNewBooking={() => handleContinueBooking()}
+            onSignOut={onSignOut}
+            onConfirmAttendance={handleConfirmAttendance}
+            onOpenProofModal={(appt, currentRef, currentMethod) => {
+              setProofModalAppt(appt);
+              setProofRefDraft(currentRef);
+              setProofMethodDraft(currentMethod);
+            }}
+            onOpenDocument={(appt) => setDocumentAppointment(appt)}
+            onRequestCancel={(id) => setConfirmCancelId(id)}
+            onConfirmCancel={handleCancelAppointment}
+          />
         )}
       </main>
 

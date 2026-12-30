@@ -1,5 +1,5 @@
 import 'dotenv/config';
-import express from 'express';
+import express, { type Request, type Response } from 'express';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -10,19 +10,73 @@ const __dirname = path.dirname(__filename);
 
 const PORT = Number(process.env.PORT) || 3000;
 const IS_PROD = process.env.NODE_ENV === 'production';
-const ADMIN_TOKEN_EMAIL = (process.env.ADMIN_TOKEN_EMAIL || 'beisander2@gmail.com').trim();
+const ADMIN_TOKEN_EMAIL = (process.env.ADMIN_TOKEN_EMAIL || 'beisander2@gmail.com')
+  .trim()
+  .toLowerCase();
 
-// Simple in-memory rate limiter for /api/send-token-request (max 8 requests per 10 min per IP)
-const rateBucket = new Map<string, { count: number; resetAt: number }>();
+interface FirebaseAppletConfig {
+  projectId: string;
+  apiKey: string;
+  firestoreDatabaseId?: string;
+}
 
-function checkRateLimit(ip: string): boolean {
+function loadFirebaseAppletConfig(): FirebaseAppletConfig | null {
+  try {
+    const configPath = path.resolve(__dirname, 'firebase-applet-config.json');
+    if (!fs.existsSync(configPath)) return null;
+    const parsed = JSON.parse(fs.readFileSync(configPath, 'utf8')) as Partial<FirebaseAppletConfig>;
+    if (parsed.projectId && parsed.apiKey) {
+      return {
+        projectId: parsed.projectId,
+        apiKey: parsed.apiKey,
+        firestoreDatabaseId: parsed.firestoreDatabaseId || '(default)',
+      };
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+const FIREBASE_CONFIG = loadFirebaseAppletConfig();
+
+// Per-bucket in-memory rate limiter with periodic stale-entry pruning (prevents unbounded growth)
+interface RateBucketEntry {
+  count: number;
+  resetAt: number;
+}
+
+const rateBuckets = new Map<string, RateBucketEntry>();
+const RATE_BUCKET_MAX_ENTRIES = 5000;
+
+function pruneExpiredRateBuckets(now: number): void {
+  if (rateBuckets.size < 200) return;
+  for (const [k, entry] of rateBuckets.entries()) {
+    if (now > entry.resetAt) {
+      rateBuckets.delete(k);
+    }
+  }
+  if (rateBuckets.size > RATE_BUCKET_MAX_ENTRIES) {
+    const overflow = rateBuckets.size - RATE_BUCKET_MAX_ENTRIES;
+    let removed = 0;
+    for (const k of rateBuckets.keys()) {
+      rateBuckets.delete(k);
+      removed += 1;
+      if (removed >= overflow) break;
+    }
+  }
+}
+
+function checkRateLimit(bucket: string, ip: string, maxRequests: number, windowMs: number): boolean {
   const now = Date.now();
-  const existing = rateBucket.get(ip);
+  pruneExpiredRateBuckets(now);
+  const key = `${bucket}:${ip}`;
+  const existing = rateBuckets.get(key);
   if (!existing || now > existing.resetAt) {
-    rateBucket.set(ip, { count: 1, resetAt: now + 10 * 60 * 1000 });
+    rateBuckets.set(key, { count: 1, resetAt: now + windowMs });
     return true;
   }
-  if (existing.count >= 8) {
+  if (existing.count >= maxRequests) {
     return false;
   }
   existing.count += 1;
@@ -40,7 +94,259 @@ function escapeHtml(value: string): string {
 
 function cleanString(value: unknown, maxLen: number): string {
   if (typeof value !== 'string') return '';
-  return value.trim().slice(0, maxLen);
+  return value.replace(/\0/g, '').trim().slice(0, maxLen);
+}
+
+/**
+ * Strips CR, LF, quotes, and angle brackets to prevent SMTP/email header injection.
+ */
+function cleanHeaderString(value: unknown, maxLen: number): string {
+  return cleanString(value, maxLen)
+    .replace(/[\r\n"<>]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+function parseAllowedOrigins(): Set<string> {
+  const set = new Set<string>([
+    'https://localhost',
+    'http://localhost',
+    'capacitor://localhost',
+    'ionic://localhost',
+    `http://localhost:${PORT}`,
+    `http://127.0.0.1:${PORT}`,
+  ]);
+
+  const rawList = [
+    process.env.ALLOWED_ORIGINS || '',
+    process.env.APP_URL || '',
+    process.env.VITE_PUBLIC_APP_URL || '',
+  ]
+    .join(',')
+    .split(',')
+    .map((s) => s.trim())
+    .filter(Boolean);
+
+  for (const item of rawList) {
+    try {
+      const u = new URL(item);
+      if (u.protocol === 'https:' || u.protocol === 'http:') {
+        set.add(u.origin);
+      }
+    } catch {
+      // Ignore invalid origin entries
+    }
+  }
+  return set;
+}
+
+function sanitizeConfirmUrl(rawUrl: string, req: Request): string {
+  if (!rawUrl) return '';
+  try {
+    const parsed = new URL(rawUrl);
+    if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') {
+      return '';
+    }
+    const allowedHosts = new Set<string>();
+    for (const candidate of [process.env.VITE_PUBLIC_APP_URL, process.env.APP_URL]) {
+      if (!candidate) continue;
+      try {
+        allowedHosts.add(new URL(candidate).host.toLowerCase());
+      } catch {
+        // Ignore invalid env URL
+      }
+    }
+    const reqHost = (req.get('host') || '').trim().toLowerCase();
+    if (reqHost && !reqHost.startsWith('localhost') && !reqHost.startsWith('127.0.0.1')) {
+      allowedHosts.add(reqHost);
+    }
+    if (!IS_PROD && reqHost) {
+      allowedHosts.add(reqHost);
+    }
+
+    // Never allow localhost phishing/broken URLs in production emails
+    if (
+      IS_PROD &&
+      (parsed.hostname === 'localhost' || parsed.hostname === '127.0.0.1')
+    ) {
+      return '';
+    }
+
+    // Strictly enforce trusted host allowlist when configured or derivable from request
+    if (allowedHosts.size > 0 && !allowedHosts.has(parsed.host.toLowerCase())) {
+      return '';
+    }
+
+    // Only allow confirmation deep-link path (`/` with `confirm` query param)
+    const confirmParam = parsed.searchParams.get('confirm') || '';
+    if (!/^[a-zA-Z0-9_-]{4,128}$/.test(confirmParam)) {
+      return '';
+    }
+
+    const safe = new URL('/', parsed.origin);
+    safe.searchParams.set('confirm', confirmParam);
+    const protocolParam = parsed.searchParams.get('protocol') || '';
+    if (/^[A-Z0-9-]{4,24}$/.test(protocolParam)) {
+      safe.searchParams.set('protocol', protocolParam);
+    }
+    return safe.toString();
+  } catch {
+    return '';
+  }
+}
+
+interface VerifiedFirebaseUser {
+  uid: string;
+  email: string;
+  emailVerified: boolean;
+  idToken: string;
+}
+
+async function verifyFirebaseIdToken(req: Request): Promise<VerifiedFirebaseUser | null> {
+  if (!FIREBASE_CONFIG?.apiKey) return null;
+  const authHeader = req.get('authorization') || '';
+  if (!authHeader.startsWith('Bearer ')) return null;
+  const idToken = authHeader.slice(7).trim();
+  if (!idToken || idToken.length > 4096) return null;
+
+  try {
+    const resp = await fetch(
+      `https://identitytoolkit.googleapis.com/v1/accounts:lookup?key=${encodeURIComponent(FIREBASE_CONFIG.apiKey)}`,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ idToken }),
+      },
+    );
+    if (!resp.ok) return null;
+    const data = (await resp.json()) as {
+      users?: Array<{ localId?: string; email?: string; emailVerified?: boolean }>;
+    };
+    const user = data.users?.[0];
+    if (!user?.localId || !user.email) return null;
+    return {
+      uid: user.localId,
+      email: user.email.trim().toLowerCase(),
+      emailVerified: Boolean(user.emailVerified),
+      idToken,
+    };
+  } catch {
+    return null;
+  }
+}
+
+async function verifyActiveStaffMember(verifiedUser: VerifiedFirebaseUser): Promise<boolean> {
+  if (!verifiedUser.emailVerified) return false;
+  if (verifiedUser.email === ADMIN_TOKEN_EMAIL) return true;
+  if (!FIREBASE_CONFIG?.projectId) return false;
+
+  const dbId = FIREBASE_CONFIG.firestoreDatabaseId || '(default)';
+  const docUrl = `https://firestore.googleapis.com/v1/projects/${encodeURIComponent(
+    FIREBASE_CONFIG.projectId,
+  )}/databases/${encodeURIComponent(dbId)}/documents/staffMembers/${encodeURIComponent(
+    verifiedUser.uid,
+  )}`;
+
+  try {
+    const resp = await fetch(docUrl, {
+      method: 'GET',
+      headers: {
+        Authorization: `Bearer ${verifiedUser.idToken}`,
+      },
+    });
+    if (!resp.ok) return false;
+    const doc = (await resp.json()) as {
+      fields?: {
+        active?: { booleanValue?: boolean };
+        role?: { stringValue?: string };
+      };
+    };
+    const isActive = doc.fields?.active?.booleanValue === true;
+    const role = doc.fields?.role?.stringValue || '';
+    return isActive && (role === 'doctor' || role === 'admin');
+  } catch {
+    return false;
+  }
+}
+
+async function sendEmailViaConfiguredProvider(params: {
+  fromDisplayName: string;
+  to: string;
+  replyTo?: string;
+  subject: string;
+  text: string;
+  html: string;
+}): Promise<{ delivered: boolean; provider: 'smtp' | 'resend' | 'none'; code?: string }> {
+  const safeFromName = cleanHeaderString(params.fromDisplayName, 80) || 'Barbershopstyle';
+  const safeSubject = cleanHeaderString(params.subject, 180) || 'Barbershopstyle';
+
+  const smtpUser = (process.env.SMTP_USER || '').trim();
+  const smtpPass = (process.env.SMTP_PASS || '').trim();
+  if (smtpUser && smtpPass) {
+    try {
+      const smtpHost = (process.env.SMTP_HOST || 'smtp.gmail.com').trim();
+      const smtpPort = Number(process.env.SMTP_PORT) || 465;
+      const transporter = nodemailer.createTransport({
+        host: smtpHost,
+        port: smtpPort,
+        secure: smtpPort === 465,
+        auth: { user: smtpUser, pass: smtpPass },
+      });
+
+      await transporter.sendMail({
+        from: `"${safeFromName}" <${smtpUser}>`,
+        to: params.to,
+        ...(params.replyTo ? { replyTo: params.replyTo } : {}),
+        subject: safeSubject,
+        text: params.text,
+        html: params.html,
+      });
+      return { delivered: true, provider: 'smtp' };
+    } catch (err) {
+      console.error(
+        '[Barbershopstyle] SMTP delivery error:',
+        err instanceof Error ? err.message : 'Unknown error',
+      );
+      return { delivered: false, provider: 'smtp', code: 'SMTP_DELIVERY_FAILED' };
+    }
+  }
+
+  const resendKey = (process.env.RESEND_API_KEY || '').trim();
+  if (resendKey) {
+    try {
+      const fromAddress = (
+        process.env.RESEND_FROM || `${safeFromName} <onboarding@resend.dev>`
+      ).trim();
+      const res = await fetch('https://api.resend.com/emails', {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${resendKey}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({
+          from: fromAddress,
+          to: [params.to],
+          ...(params.replyTo ? { reply_to: params.replyTo } : {}),
+          subject: safeSubject,
+          text: params.text,
+          html: params.html,
+        }),
+      });
+      if (res.ok) {
+        return { delivered: true, provider: 'resend' };
+      }
+      console.error('[Barbershopstyle] Resend delivery HTTP error:', res.status);
+      return { delivered: false, provider: 'resend', code: 'RESEND_DELIVERY_FAILED' };
+    } catch (err) {
+      console.error(
+        '[Barbershopstyle] Resend delivery error:',
+        err instanceof Error ? err.message : 'Unknown error',
+      );
+      return { delivered: false, provider: 'resend', code: 'RESEND_DELIVERY_FAILED' };
+    }
+  }
+
+  return { delivered: false, provider: 'none', code: 'EMAIL_PROVIDER_NOT_CONFIGURED' };
 }
 
 interface TokenEmailPayload {
@@ -51,9 +357,7 @@ interface TokenEmailPayload {
   clinicName: string;
 }
 
-async function dispatchAdminEmail(
-  payload: TokenEmailPayload,
-): Promise<{ delivered: boolean; provider: 'smtp' | 'resend' | 'none'; detail?: string }> {
+async function dispatchAdminEmail(payload: TokenEmailPayload) {
   const tipoLabel =
     payload.purpose === 'recovery'
       ? 'Restablecimiento de acceso (Token SHA-256)'
@@ -92,72 +396,146 @@ async function dispatchAdminEmail(
     </div>
   `;
 
-  const smtpUser = (process.env.SMTP_USER || '').trim();
-  const smtpPass = (process.env.SMTP_PASS || '').trim();
-  if (smtpUser && smtpPass) {
-    try {
-      const smtpHost = (process.env.SMTP_HOST || 'smtp.gmail.com').trim();
-      const smtpPort = Number(process.env.SMTP_PORT) || 465;
-      const transporter = nodemailer.createTransport({
-        host: smtpHost,
-        port: smtpPort,
-        secure: smtpPort === 465,
-        auth: { user: smtpUser, pass: smtpPass },
-      });
+  return sendEmailViaConfiguredProvider({
+    fromDisplayName: 'Barbershopstyle',
+    to: ADMIN_TOKEN_EMAIL,
+    replyTo: payload.requesterEmail,
+    subject,
+    text: textBody,
+    html: htmlBody,
+  });
+}
 
-      await transporter.sendMail({
-        from: `"Barbershopstyle" <${smtpUser}>`,
-        to: ADMIN_TOKEN_EMAIL,
-        replyTo: payload.requesterEmail,
-        subject,
-        text: textBody,
-        html: htmlBody,
-      });
-      return { delivered: true, provider: 'smtp' };
-    } catch (err) {
-      const detail = err instanceof Error ? err.message : 'SMTP error';
-      return { delivered: false, provider: 'smtp', detail };
-    }
-  }
+function buildReminderEmailContent(params: {
+  patientName: string;
+  professionalName: string;
+  serviceName: string;
+  totalPrice: string;
+  deposit15: string;
+  balance85: string;
+  dateLabel: string;
+  time: string;
+  protocol: string;
+  clinicName: string;
+  customNote: string;
+  confirmUrl: string;
+  lang: 'pt-BR' | 'es-VE';
+}): { subject: string; textBody: string; htmlBody: string } {
+  const isPt = params.lang === 'pt-BR';
+  const subject = isPt
+    ? `[${params.clinicName}] Lembrete 1h antes · Confirme sua presença (${params.dateLabel} ${params.time})`
+    : `[${params.clinicName}] Recordatorio 1h antes · Confirma tu asistencia (${params.dateLabel} ${params.time})`;
 
-  const resendKey = (process.env.RESEND_API_KEY || '').trim();
-  if (resendKey) {
-    try {
-      const fromAddress = (
-        process.env.RESEND_FROM || 'Barbershopstyle <onboarding@resend.dev>'
-      ).trim();
-      const res = await fetch('https://api.resend.com/emails', {
-        method: 'POST',
-        headers: {
-          Authorization: `Bearer ${resendKey}`,
-          'Content-Type': 'application/json',
-        },
-        body: JSON.stringify({
-          from: fromAddress,
-          to: [ADMIN_TOKEN_EMAIL],
-          reply_to: payload.requesterEmail,
-          subject,
-          text: textBody,
-          html: htmlBody,
-        }),
-      });
-      if (res.ok) {
-        return { delivered: true, provider: 'resend' };
-      }
-      const errText = await res.text().catch(() => '');
-      return { delivered: false, provider: 'resend', detail: errText.slice(0, 200) };
-    } catch (err) {
-      const detail = err instanceof Error ? err.message : 'Resend error';
-      return { delivered: false, provider: 'resend', detail };
-    }
-  }
+  const textBody = isPt
+    ? [
+        `Olá ${params.patientName},`,
+        '',
+        `Falta cerca de 1 hora para o seu atendimento na ${params.clinicName}:`,
+        `• Serviço: ${params.serviceName}`,
+        `• Barbeiro: ${params.professionalName}`,
+        `• Data e horário: ${params.dateLabel} às ${params.time}`,
+        `• Código: ${params.protocol}`,
+        params.totalPrice ? `• Valor total: ${params.totalPrice}` : '',
+        params.deposit15 ? `• Reserva de 15% (paga): ${params.deposit15}` : '',
+        params.balance85 ? `• Saldo restante no local (85%): ${params.balance85}` : '',
+        params.confirmUrl ? `\nConfirme sua presença com 1 clique:\n${params.confirmUrl}` : '',
+        params.customNote ? `\nObservações:\n${params.customNote}` : '',
+        '',
+        'Atenção: o não comparecimento ao horário marcado implica a perda do valor de 15% pago pela reserva (agendamento abandonado).',
+      ]
+        .filter(Boolean)
+        .join('\n')
+    : [
+        `Hola ${params.patientName},`,
+        '',
+        `Falta aproximadamente 1 hora para tu cita en ${params.clinicName}:`,
+        `• Servicio: ${params.serviceName}`,
+        `• Barbero: ${params.professionalName}`,
+        `• Fecha y horario: ${params.dateLabel} a las ${params.time}`,
+        `• Código: ${params.protocol}`,
+        params.totalPrice ? `• Valor total: ${params.totalPrice}` : '',
+        params.deposit15 ? `• Cuota de confirmación (15%): ${params.deposit15}` : '',
+        params.balance85 ? `• Saldo restante en local (85%): ${params.balance85}` : '',
+        params.confirmUrl ? `\nConfirma tu asistencia con 1 clic:\n${params.confirmUrl}` : '',
+        params.customNote ? `\nNotas adicionales:\n${params.customNote}` : '',
+        '',
+        'Importante: la no comparecencia al horario marcado implica la pérdida del 15% abonado por la reserva (agendamiento abandonado).',
+      ]
+        .filter(Boolean)
+        .join('\n');
 
-  return { delivered: false, provider: 'none', detail: 'EMAIL_PROVIDER_NOT_CONFIGURED' };
+  const ctaHtml = params.confirmUrl
+    ? `<div style="margin:20px 0;text-align:center;">
+         <a href="${escapeHtml(params.confirmUrl)}" style="display:inline-block;background:#C82333;color:#ffffff;text-decoration:none;font-weight:bold;padding:12px 24px;border-radius:10px;font-size:14px;">
+           ${isPt ? 'Confirmar presença agora' : 'Confirmar asistencia ahora'}
+         </a>
+       </div>`
+    : '';
+
+  const htmlBody = `
+    <div style="font-family:Arial,sans-serif;max-width:560px;margin:0 auto;border:1px solid #cbd5e1;border-radius:12px;overflow:hidden;">
+      <div style="background:#132B54;color:#ffffff;padding:20px 24px;border-bottom:4px solid #C82333;">
+        <h2 style="margin:0;font-size:18px;">${escapeHtml(params.clinicName)} · ${isPt ? 'Lembrete 1h Antes' : 'Recordatorio 1h Antes'}</h2>
+      </div>
+      <div style="padding:20px 24px;color:#0F1D3A;font-size:14px;line-height:1.6;">
+        <p style="margin-top:0;">${isPt ? `Olá <strong>${escapeHtml(params.patientName)}</strong>, falta cerca de 1 hora para o seu horário na barbearia:` : `Hola <strong>${escapeHtml(params.patientName)}</strong>, falta aproximadamente 1 hora para tu cita en la barbería:`}</p>
+        <table style="width:100%;border-collapse:collapse;margin:14px 0;">
+          <tr><td style="padding:6px 0;color:#475569;width:165px;">${isPt ? 'Serviço:' : 'Servicio:'}</td><td style="padding:6px 0;font-weight:bold;">${escapeHtml(params.serviceName)}</td></tr>
+          <tr><td style="padding:6px 0;color:#475569;">${isPt ? 'Barbeiro:' : 'Barbero:'}</td><td style="padding:6px 0;font-weight:bold;">${escapeHtml(params.professionalName)}</td></tr>
+          <tr><td style="padding:6px 0;color:#475569;">${isPt ? 'Data e horário:' : 'Fecha y horario:'}</td><td style="padding:6px 0;font-weight:bold;">${escapeHtml(params.dateLabel)} · ${escapeHtml(params.time)}</td></tr>
+          <tr><td style="padding:6px 0;color:#475569;">${isPt ? 'Código:' : 'Código:'}</td><td style="padding:6px 0;font-family:monospace;">${escapeHtml(params.protocol)}</td></tr>
+          ${params.deposit15 ? `<tr><td style="padding:6px 0;color:#475569;">Reserva (15%):</td><td style="padding:6px 0;font-family:monospace;font-weight:bold;color:#C82333;">${escapeHtml(params.deposit15)}</td></tr>` : ''}
+          ${params.balance85 ? `<tr><td style="padding:6px 0;color:#475569;">${isPt ? 'Restante no local (85%):' : 'Restante en local (85%):'}</td><td style="padding:6px 0;font-family:monospace;font-weight:bold;">${escapeHtml(params.balance85)}</td></tr>` : ''}
+        </table>
+        ${ctaHtml}
+        ${params.customNote ? `<p style="padding:12px;background:#F6F8FC;border-radius:8px;color:#334155;font-size:13px;">${escapeHtml(params.customNote)}</p>` : ''}
+        <div style="margin-top:14px;padding:12px;background:#FEF2F2;border:1px solid #FECACA;border-radius:8px;color:#991B1B;font-size:12px;">
+          ${isPt ? '<strong>Atenção:</strong> confirme sua presença 1 hora antes. O não comparecimento ao horário marcado implica a <strong>perda do valor de 15% pago</strong> (agendamento abandonado).' : '<strong>Importante:</strong> confirma tu asistencia 1 hora antes. La no comparecencia implica la <strong>pérdida del 15% abonado</strong> (agendamiento abandonado).'}
+        </div>
+      </div>
+    </div>
+  `;
+
+  return { subject, textBody, htmlBody };
 }
 
 async function startServer() {
   const app = express();
+  app.disable('x-powered-by');
   app.set('trust proxy', 1);
+
+  const allowedOrigins = parseAllowedOrigins();
+
+  // Global security headers & CORS applied BEFORE all /api/* and static routes
+  app.use((req, res, next) => {
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
+    res.setHeader('X-Frame-Options', 'SAMEORIGIN');
+    res.setHeader('X-DNS-Prefetch-Control', 'off');
+    res.setHeader('Permissions-Policy', 'camera=(), microphone=(), geolocation=()');
+    if (IS_PROD) {
+      res.setHeader('Strict-Transport-Security', 'max-age=31536000; includeSubDomains');
+    }
+
+    const origin = req.get('origin');
+    if (origin) {
+      const sameHostOrigin = `${req.protocol}://${req.get('host')}`;
+      if (origin === sameHostOrigin || allowedOrigins.has(origin) || !IS_PROD) {
+        res.setHeader('Access-Control-Allow-Origin', origin);
+        res.setHeader('Vary', 'Origin');
+        res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
+        res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization, X-Cron-Secret');
+        res.setHeader('Access-Control-Max-Age', '600');
+      }
+      if (req.method === 'OPTIONS') {
+        res.status(204).end();
+        return;
+      }
+    }
+
+    next();
+  });
+
   app.use(express.json({ limit: '32kb' }));
 
   app.get('/api/health', (_req, res) => {
@@ -166,12 +544,13 @@ async function startServer() {
       emailConfigured: Boolean(
         (process.env.SMTP_USER && process.env.SMTP_PASS) || process.env.RESEND_API_KEY,
       ),
+      cronConfigured: Boolean((process.env.CRON_SECRET || '').trim()),
     });
   });
 
-  app.post('/api/send-token-request', async (req, res) => {
+  app.post('/api/send-token-request', async (req: Request, res: Response) => {
     const ip = req.ip || 'unknown';
-    if (!checkRateLimit(ip)) {
+    if (!checkRateLimit('token-request', ip, 6, 10 * 60 * 1000)) {
       res.status(429).json({
         delivered: false,
         error: 'Demasiadas solicitudes recientes. Espera unos minutos e inténtalo nuevamente.',
@@ -179,11 +558,17 @@ async function startServer() {
       return;
     }
 
-    const requesterName = cleanString(req.body?.requesterName, 100);
-    const requesterEmail = cleanString(req.body?.requesterEmail, 120).toLowerCase();
+    const requesterName = cleanHeaderString(req.body?.requesterName, 100);
+    let requesterEmail = cleanHeaderString(req.body?.requesterEmail, 120).toLowerCase();
     const purpose = req.body?.purpose === 'access' ? 'access' : 'recovery';
     const note = cleanString(req.body?.note, 300);
-    const clinicName = cleanString(req.body?.clinicName, 100) || 'Barbershopstyle';
+    const clinicName = cleanHeaderString(req.body?.clinicName, 100) || 'Barbershopstyle';
+
+    // If caller supplied a Firebase ID token, bind requesterEmail to the authenticated user
+    const verifiedUser = await verifyFirebaseIdToken(req);
+    if (verifiedUser) {
+      requesterEmail = verifiedUser.email;
+    }
 
     if (requesterName.length < 2 || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(requesterEmail)) {
       res.status(400).json({
@@ -204,14 +589,13 @@ async function startServer() {
     res.json({
       delivered: result.delivered,
       provider: result.provider,
-      targetAdminEmail: ADMIN_TOKEN_EMAIL,
-      reason: result.delivered ? undefined : result.detail,
+      reason: result.delivered ? undefined : result.code,
     });
   });
 
-  app.post('/api/send-appointment-reminder', async (req, res) => {
+  app.post('/api/send-appointment-reminder', async (req: Request, res: Response) => {
     const ip = req.ip || 'unknown';
-    if (!checkRateLimit(ip)) {
+    if (!checkRateLimit('appointment-reminder', ip, 20, 10 * 60 * 1000)) {
       res.status(429).json({
         delivered: false,
         error: 'Demasiados envíos recientes. Espera unos minutos e inténtalo nuevamente.',
@@ -219,33 +603,49 @@ async function startServer() {
       return;
     }
 
-    const patientName = cleanString(req.body?.patientName, 100);
-    const patientEmail = cleanString(req.body?.patientEmail, 120).toLowerCase();
-    const professionalName = cleanString(req.body?.professionalName, 100);
-    const serviceName = cleanString(req.body?.serviceName, 100) || 'Servicio de barbería';
-    const totalPrice = cleanString(req.body?.totalPrice, 24);
-    const deposit15 = cleanString(req.body?.deposit15, 24);
-    const balance85 = cleanString(req.body?.balance85, 24);
-    const dateLabel = cleanString(req.body?.dateLabel, 40);
-    const time = cleanString(req.body?.time, 20);
-    const protocol = cleanString(req.body?.protocol, 30);
-    const clinicName = cleanString(req.body?.clinicName, 100) || 'Barbershopstyle';
-    const customNote = cleanString(req.body?.customNote, 400);
-    const lang = req.body?.lang === 'pt-BR' ? 'pt-BR' : 'es-VE';
-    const isPt = lang === 'pt-BR';
+    // Strict authentication: only verified active staff or Master Admin (or authorized cron) can send reminder emails
+    const cronHeader = (req.get('x-cron-secret') || '').trim();
+    const configuredCronSecret = (process.env.CRON_SECRET || '').trim();
+    const isCronAuthorized =
+      Boolean(configuredCronSecret) &&
+      cronHeader.length > 0 &&
+      cronHeader === configuredCronSecret;
 
-    let confirmUrl = '';
-    const rawConfirmUrl = cleanString(req.body?.confirmUrl, 400);
-    if (rawConfirmUrl) {
-      try {
-        const parsed = new URL(rawConfirmUrl);
-        if (parsed.protocol === 'https:' || parsed.protocol === 'http:') {
-          confirmUrl = parsed.toString();
-        }
-      } catch {
-        confirmUrl = '';
+    if (!isCronAuthorized) {
+      const verifiedUser = await verifyFirebaseIdToken(req);
+      if (!verifiedUser) {
+        res.status(401).json({
+          delivered: false,
+          error: 'Autenticación requerida para enviar recordatorios.',
+        });
+        return;
+      }
+      const isStaff = await verifyActiveStaffMember(verifiedUser);
+      if (!isStaff) {
+        res.status(403).json({
+          delivered: false,
+          error: 'Permisos insuficientes. Solo operadores activos pueden enviar recordatorios.',
+        });
+        return;
       }
     }
+
+    const patientName = cleanHeaderString(req.body?.patientName, 100);
+    const patientEmail = cleanHeaderString(req.body?.patientEmail, 120).toLowerCase();
+    const professionalName = cleanHeaderString(req.body?.professionalName, 100);
+    const serviceName = cleanHeaderString(req.body?.serviceName, 100) || 'Servicio de barbería';
+    const totalPrice = cleanHeaderString(req.body?.totalPrice, 24);
+    const deposit15 = cleanHeaderString(req.body?.deposit15, 24);
+    const balance85 = cleanHeaderString(req.body?.balance85, 24);
+    const dateLabel = cleanHeaderString(req.body?.dateLabel, 40);
+    const time = cleanHeaderString(req.body?.time, 20);
+    const protocol = cleanHeaderString(req.body?.protocol, 30);
+    const clinicName = cleanHeaderString(req.body?.clinicName, 100) || 'Barbershopstyle';
+    const customNote = cleanString(req.body?.customNote, 400);
+    const lang: 'pt-BR' | 'es-VE' = req.body?.lang === 'pt-BR' ? 'pt-BR' : 'es-VE';
+    const isPt = lang === 'pt-BR';
+
+    const confirmUrl = sanitizeConfirmUrl(cleanString(req.body?.confirmUrl, 400), req);
 
     if (patientName.length < 2 || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(patientEmail)) {
       res.status(400).json({
@@ -257,151 +657,97 @@ async function startServer() {
       return;
     }
 
-    const subject = isPt
-      ? `[${clinicName}] Lembrete 1h antes · Confirme sua presença (${dateLabel} ${time})`
-      : `[${clinicName}] Recordatorio 1h antes · Confirma tu asistencia (${dateLabel} ${time})`;
-    const textBody = isPt
-      ? [
-          `Olá ${patientName},`,
-          '',
-          `Falta cerca de 1 hora para o seu atendimento na ${clinicName}:`,
-          `• Serviço: ${serviceName}`,
-          `• Barbeiro: ${professionalName}`,
-          `• Data e horário: ${dateLabel} às ${time}`,
-          `• Código: ${protocol}`,
-          totalPrice ? `• Valor total: ${totalPrice}` : '',
-          deposit15 ? `• Reserva de 15% (paga): ${deposit15}` : '',
-          balance85 ? `• Saldo restante no local (85%): ${balance85}` : '',
-          confirmUrl ? `\nConfirme sua presença com 1 clique:\n${confirmUrl}` : '',
-          customNote ? `\nObservações:\n${customNote}` : '',
-          '',
-          'Atenção: o não comparecimento ao horário marcado implica a perda do valor de 15% pago pela reserva (agendamento abandonado).',
-        ]
-          .filter(Boolean)
-          .join('\n')
-      : [
-          `Hola ${patientName},`,
-          '',
-          `Falta aproximadamente 1 hora para tu cita en ${clinicName}:`,
-          `• Servicio: ${serviceName}`,
-          `• Barbero: ${professionalName}`,
-          `• Fecha y horario: ${dateLabel} a las ${time}`,
-          `• Código: ${protocol}`,
-          totalPrice ? `• Valor total: ${totalPrice}` : '',
-          deposit15 ? `• Cuota de confirmación (15%): ${deposit15}` : '',
-          balance85 ? `• Saldo restante en local (85%): ${balance85}` : '',
-          confirmUrl ? `\nConfirma tu asistencia con 1 clic:\n${confirmUrl}` : '',
-          customNote ? `\nNotas adicionales:\n${customNote}` : '',
-          '',
-          'Importante: la no comparecencia al horario marcado implica la pérdida del 15% abonado por la reserva (agendamiento abandonado).',
-        ]
-          .filter(Boolean)
-          .join('\n');
+    const { subject, textBody, htmlBody } = buildReminderEmailContent({
+      patientName,
+      professionalName,
+      serviceName,
+      totalPrice,
+      deposit15,
+      balance85,
+      dateLabel,
+      time,
+      protocol,
+      clinicName,
+      customNote,
+      confirmUrl,
+      lang,
+    });
 
-    const ctaHtml = confirmUrl
-      ? `<div style="margin:20px 0;text-align:center;">
-           <a href="${escapeHtml(confirmUrl)}" style="display:inline-block;background:#C82333;color:#ffffff;text-decoration:none;font-weight:bold;padding:12px 24px;border-radius:10px;font-size:14px;">
-             ${isPt ? 'Confirmar presença agora' : 'Confirmar asistencia ahora'}
-           </a>
-         </div>`
-      : '';
+    const result = await sendEmailViaConfiguredProvider({
+      fromDisplayName: clinicName,
+      to: patientEmail,
+      subject,
+      text: textBody,
+      html: htmlBody,
+    });
 
-    const htmlBody = `
-      <div style="font-family:Arial,sans-serif;max-width:560px;margin:0 auto;border:1px solid #cbd5e1;border-radius:12px;overflow:hidden;">
-        <div style="background:#132B54;color:#ffffff;padding:20px 24px;border-bottom:4px solid #C82333;">
-          <h2 style="margin:0;font-size:18px;">${escapeHtml(clinicName)} · ${isPt ? 'Lembrete 1h Antes' : 'Recordatorio 1h Antes'}</h2>
-        </div>
-        <div style="padding:20px 24px;color:#0F1D3A;font-size:14px;line-height:1.6;">
-          <p style="margin-top:0;">${isPt ? `Olá <strong>${escapeHtml(patientName)}</strong>, falta cerca de 1 hora para o seu horário na barbearia:` : `Hola <strong>${escapeHtml(patientName)}</strong>, falta aproximadamente 1 hora para tu cita en la barbería:`}</p>
-          <table style="width:100%;border-collapse:collapse;margin:14px 0;">
-            <tr><td style="padding:6px 0;color:#475569;width:165px;">${isPt ? 'Serviço:' : 'Servicio:'}</td><td style="padding:6px 0;font-weight:bold;">${escapeHtml(serviceName)}</td></tr>
-            <tr><td style="padding:6px 0;color:#475569;">${isPt ? 'Barbeiro:' : 'Barbero:'}</td><td style="padding:6px 0;font-weight:bold;">${escapeHtml(professionalName)}</td></tr>
-            <tr><td style="padding:6px 0;color:#475569;">${isPt ? 'Data e horário:' : 'Fecha y horario:'}</td><td style="padding:6px 0;font-weight:bold;">${escapeHtml(dateLabel)} · ${escapeHtml(time)}</td></tr>
-            <tr><td style="padding:6px 0;color:#475569;">${isPt ? 'Código:' : 'Código:'}</td><td style="padding:6px 0;font-family:monospace;">${escapeHtml(protocol)}</td></tr>
-            ${deposit15 ? `<tr><td style="padding:6px 0;color:#475569;">${isPt ? 'Reserva (15%):' : 'Reserva (15%):'}</td><td style="padding:6px 0;font-family:monospace;font-weight:bold;color:#C82333;">${escapeHtml(deposit15)}</td></tr>` : ''}
-            ${balance85 ? `<tr><td style="padding:6px 0;color:#475569;">${isPt ? 'Restante no local (85%):' : 'Restante en local (85%):'}</td><td style="padding:6px 0;font-family:monospace;font-weight:bold;">${escapeHtml(balance85)}</td></tr>` : ''}
-          </table>
-          ${ctaHtml}
-          ${customNote ? `<p style="padding:12px;background:#F6F8FC;border-radius:8px;color:#334155;font-size:13px;">${escapeHtml(customNote)}</p>` : ''}
-          <div style="margin-top:14px;padding:12px;background:#FEF2F2;border:1px solid #FECACA;border-radius:8px;color:#991B1B;font-size:12px;">
-            ${isPt ? '<strong>Atenção:</strong> confirme sua presença 1 hora antes. O não comparecimento ao horário marcado implica a <strong>perda do valor de 15% pago</strong> (agendamento abandonado).' : '<strong>Importante:</strong> confirma tu asistencia 1 hora antes. La no comparecencia implica la <strong>pérdida del 15% abonado</strong> (agendamiento abandonado).'}
-          </div>
-        </div>
-      </div>
-    `;
+    res.json({
+      delivered: result.delivered,
+      provider: result.provider,
+      reason: result.delivered ? undefined : result.code,
+    });
+  });
 
-    const smtpUser = (process.env.SMTP_USER || '').trim();
-    const smtpPass = (process.env.SMTP_PASS || '').trim();
-    if (smtpUser && smtpPass) {
-      try {
-        const smtpHost = (process.env.SMTP_HOST || 'smtp.gmail.com').trim();
-        const smtpPort = Number(process.env.SMTP_PORT) || 465;
-        const transporter = nodemailer.createTransport({
-          host: smtpHost,
-          port: smtpPort,
-          secure: smtpPort === 465,
-          auth: { user: smtpUser, pass: smtpPass },
-        });
-        await transporter.sendMail({
-          from: `"${clinicName}" <${smtpUser}>`,
-          to: patientEmail,
-          subject,
-          text: textBody,
-          html: htmlBody,
-        });
-        res.json({ delivered: true, provider: 'smtp' });
-        return;
-      } catch (err) {
-        res.json({
-          delivered: false,
-          provider: 'smtp',
-          reason: err instanceof Error ? err.message : 'SMTP error',
-        });
-        return;
-      }
+  // Batch 1-hour reminder webhook for external schedulers (Cloud Scheduler / Render Cron / GitHub Actions)
+  app.post('/api/cron/send-1h-reminders', async (req: Request, res: Response) => {
+    const ip = req.ip || 'unknown';
+    if (!checkRateLimit('cron-reminders', ip, 12, 10 * 60 * 1000)) {
+      res.status(429).json({ ok: false, error: 'Rate limit exceeded.' });
+      return;
     }
 
-    const resendKey = (process.env.RESEND_API_KEY || '').trim();
-    if (resendKey) {
-      try {
-        const fromAddress = (
-          process.env.RESEND_FROM || `${clinicName} <onboarding@resend.dev>`
-        ).trim();
-        const response = await fetch('https://api.resend.com/emails', {
-          method: 'POST',
-          headers: {
-            Authorization: `Bearer ${resendKey}`,
-            'Content-Type': 'application/json',
-          },
-          body: JSON.stringify({
-            from: fromAddress,
-            to: [patientEmail],
-            subject,
-            text: textBody,
-            html: htmlBody,
-          }),
-        });
-        if (response.ok) {
-          res.json({ delivered: true, provider: 'resend' });
-          return;
-        }
-        const errText = await response.text().catch(() => '');
-        res.json({ delivered: false, provider: 'resend', reason: errText.slice(0, 200) });
-        return;
-      } catch (err) {
-        res.json({
-          delivered: false,
-          provider: 'resend',
-          reason: err instanceof Error ? err.message : 'Resend error',
-        });
-        return;
+    const configuredSecret = (process.env.CRON_SECRET || '').trim();
+    const providedSecret = (req.get('x-cron-secret') || '').trim();
+    if (!configuredSecret || providedSecret !== configuredSecret) {
+      res.status(401).json({ ok: false, error: 'Unauthorized cron trigger.' });
+      return;
+    }
+
+    const items = Array.isArray(req.body?.reminders) ? req.body.reminders.slice(0, 50) : [];
+    const results: Array<{ appointmentId: string; delivered: boolean; provider: string }> = [];
+
+    for (const raw of items) {
+      const appointmentId = cleanHeaderString(raw?.appointmentId, 128);
+      const patientName = cleanHeaderString(raw?.patientName, 100);
+      const patientEmail = cleanHeaderString(raw?.patientEmail, 120).toLowerCase();
+      if (!appointmentId || patientName.length < 2 || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(patientEmail)) {
+        continue;
       }
+
+      const clinicName = cleanHeaderString(raw?.clinicName, 100) || 'Barbershopstyle';
+      const lang: 'pt-BR' | 'es-VE' = raw?.lang === 'pt-BR' ? 'pt-BR' : 'es-VE';
+      const confirmUrl = sanitizeConfirmUrl(cleanString(raw?.confirmUrl, 400), req);
+      const { subject, textBody, htmlBody } = buildReminderEmailContent({
+        patientName,
+        professionalName: cleanHeaderString(raw?.professionalName, 100),
+        serviceName: cleanHeaderString(raw?.serviceName, 100) || 'Servicio de barbería',
+        totalPrice: cleanHeaderString(raw?.totalPrice, 24),
+        deposit15: cleanHeaderString(raw?.deposit15, 24),
+        balance85: cleanHeaderString(raw?.balance85, 24),
+        dateLabel: cleanHeaderString(raw?.dateLabel, 40),
+        time: cleanHeaderString(raw?.time, 20),
+        protocol: cleanHeaderString(raw?.protocol, 30),
+        clinicName,
+        customNote: cleanString(raw?.customNote, 400),
+        confirmUrl,
+        lang,
+      });
+
+      const sent = await sendEmailViaConfiguredProvider({
+        fromDisplayName: clinicName,
+        to: patientEmail,
+        subject,
+        text: textBody,
+        html: htmlBody,
+      });
+      results.push({ appointmentId, delivered: sent.delivered, provider: sent.provider });
     }
 
     res.json({
-      delivered: false,
-      provider: 'none',
-      reason: 'EMAIL_PROVIDER_NOT_CONFIGURED',
+      ok: true,
+      processed: results.length,
+      deliveredCount: results.filter((r) => r.delivered).length,
+      results,
     });
   });
 
@@ -414,12 +760,6 @@ async function startServer() {
     app.use(vite.middlewares);
   } else {
     const distDir = path.resolve(__dirname, 'dist');
-    app.use((_req, res, next) => {
-      res.setHeader('X-Content-Type-Options', 'nosniff');
-      res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
-      res.setHeader('X-Frame-Options', 'SAMEORIGIN');
-      next();
-    });
     app.use(
       '/assets',
       express.static(path.join(distDir, 'assets'), {

@@ -3,7 +3,7 @@ services:
     name: barbershopstyle
     runtime: node
     plan: free
-    buildCommand: npm install --no-audit --no-fund && npm run build:client
+    buildCommand: npm ci --no-audit --no-fund && npm run build:client
     startCommand: NODE_ENV=production npm start
     healthCheckPath: /api/health
     envVars:
@@ -15,6 +15,14 @@ services:
         value: "false"
       - key: ADMIN_TOKEN_EMAIL
         value: beisander2@gmail.com
+      - key: APP_URL
+        sync: false
+      - key: ALLOWED_ORIGINS
+        sync: false
+      - key: VITE_PUBLIC_APP_URL
+        sync: false
+      - key: CRON_SECRET
+        sync: false
       - key: RESEND_API_KEY
         sync: false
       - key: RESEND_FROM

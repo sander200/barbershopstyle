@@ -59,6 +59,7 @@ import {
   type Appointment,
   type AppointmentStatus,
   type BarberService,
+  type Barbershop,
   type BarbershopProfile,
   type BookedSlot,
   type ClinicSettings,
@@ -117,6 +118,7 @@ import {
   DashboardMobileShell,
   type DashboardTab,
 } from './dashboard/DashboardMobileShell';
+import { ShopSettingsTab } from './dashboard/ShopSettingsTab';
 import { BarbershopLogo } from './MedicareLogo';
 import { PatientDirectoryTab } from './PatientDirectoryTab';
 import { RevenueControlTab } from './RevenueControlTab';
@@ -131,6 +133,7 @@ interface ProfessionalDashboardProps {
   isAdmin: boolean;
   isMasterAdmin?: boolean;
   activeShop: BarbershopProfile;
+  barbershops?: Barbershop[];
   clinicSettings: ClinicSettings;
   services: BarberService[];
   regionalConfig: RegionalShopConfig;
@@ -159,6 +162,7 @@ export function ProfessionalDashboard({
   isAdmin,
   isMasterAdmin = false,
   activeShop,
+  barbershops = [],
   clinicSettings,
   services,
   regionalConfig,
@@ -336,15 +340,24 @@ export function ProfessionalDashboard({
     }
   }, [appointments, activeShop.shopName, clinicSettings.clinicName, lang, currency, reminderTick]);
 
-  // Multi-barbershop tenant separation
+  // Multi-barbershop tenant separation (using Firestore barbershops + shopId)
   const registeredShops = useMemo(
-    () => getRegisteredBarbershops(allProfessionals, clinicSettings, regionalConfig),
-    [allProfessionals, clinicSettings, regionalConfig],
+    () =>
+      getRegisteredBarbershops(
+        allProfessionals,
+        clinicSettings,
+        regionalConfig,
+        isMasterAdmin ? barbershops : barbershops.filter((s) => s.shopId === assignedShopId),
+      ),
+    [allProfessionals, clinicSettings, regionalConfig, barbershops, isMasterAdmin, assignedShopId],
   );
 
   const activeShopObj = useMemo(() => {
     if (selectedShopSlug === 'all') return null;
-    return registeredShops.find((s) => s.slug === selectedShopSlug) || null;
+    return (
+      registeredShops.find((s) => s.shopId === selectedShopSlug || s.slug === selectedShopSlug) ||
+      null
+    );
   }, [registeredShops, selectedShopSlug]);
 
   const activeShopLabel = activeShopObj?.shopName || clinicSettings.clinicName;
@@ -353,10 +366,13 @@ export function ProfessionalDashboard({
   const scopedProfessionals = useMemo(() => {
     if (selectedShopSlug === 'all') return allProfessionals;
     return allProfessionals.filter((p) => {
+      if (activeShopObj && p.shopId) {
+        return p.shopId === activeShopObj.shopId;
+      }
       const meta = parseProfessionalShopMeta(p, clinicSettings.clinicName, regionalConfig.pixKey);
       return normalizeShopSlug(meta.shopName) === selectedShopSlug;
     });
-  }, [allProfessionals, selectedShopSlug, clinicSettings.clinicName, regionalConfig.pixKey]);
+  }, [allProfessionals, selectedShopSlug, activeShopObj, clinicSettings.clinicName, regionalConfig.pixKey]);
 
   const scopedAppointments = useMemo(() => {
     if (selectedShopSlug === 'all') return appointments;
@@ -1238,7 +1254,7 @@ export function ProfessionalDashboard({
                   setManualModalPrefill(null);
                   setShowManualModal(true);
                 }}
-                className="hidden sm:inline-flex min-h-[38px] items-center gap-1.5 px-3.5 text-xs font-semibold text-white bg-[#C82333] hover:bg-[#A61B29] rounded-xl transition-colors whitespace-nowrap cursor-pointer"
+                className="hidden sm:inline-flex min-h-[44px] items-center gap-1.5 px-3.5 text-xs font-semibold text-white bg-[#C82333] hover:bg-[#A61B29] rounded-xl transition-colors whitespace-nowrap cursor-pointer"
               >
                 <Plus className="w-3.5 h-3.5" />
                 {tr(lang, 'Nueva Reserva', 'Nova Reserva')}
@@ -1252,7 +1268,7 @@ export function ProfessionalDashboard({
                   'Pagos pendientes por validar',
                   'Pagamentos pendentes de validação',
                 )}
-                className="relative min-h-[38px] min-w-[38px] inline-flex items-center justify-center rounded-xl text-[#132B54] bg-[#EEF3FA] hover:bg-blue-100/80 transition-colors cursor-pointer"
+                className="relative min-h-[44px] min-w-[44px] inline-flex items-center justify-center rounded-xl text-[#132B54] bg-[#EEF3FA] hover:bg-blue-100/80 transition-colors cursor-pointer"
               >
                 <Bell className="w-4 h-4" />
                 {totalAlertsCount > 0 && (
@@ -1265,14 +1281,14 @@ export function ProfessionalDashboard({
               <button
                 type="button"
                 onClick={onBackToPatient}
-                className="hidden sm:inline-flex min-h-[38px] items-center gap-1.5 px-3 text-xs font-semibold text-[#132B54] bg-[#EEF3FA] hover:bg-blue-100/80 rounded-xl transition-colors whitespace-nowrap cursor-pointer"
+                className="hidden sm:inline-flex min-h-[44px] items-center gap-1.5 px-3 text-xs font-semibold text-[#132B54] bg-[#EEF3FA] hover:bg-blue-100/80 rounded-xl transition-colors whitespace-nowrap cursor-pointer"
               >
                 {tr(lang, 'Portal Clientes', 'Portal Clientes')}
               </button>
               <button
                 type="button"
                 onClick={() => void onSignOut()}
-                className="min-h-[38px] inline-flex items-center gap-1.5 px-2.5 sm:px-3 text-xs font-semibold text-slate-700 border border-slate-200 hover:bg-slate-50 rounded-xl transition-colors whitespace-nowrap cursor-pointer"
+                className="min-h-[44px] inline-flex items-center gap-1.5 px-2.5 sm:px-3 text-xs font-semibold text-slate-700 border border-slate-200 hover:bg-slate-50 rounded-xl transition-colors whitespace-nowrap cursor-pointer"
               >
                 <LogOut className="w-3.5 h-3.5" />
                 <span className="hidden xs:inline">{tr(lang, 'Salir', 'Sair')}</span>
@@ -1469,7 +1485,7 @@ export function ProfessionalDashboard({
                           target="_blank"
                           rel="noopener noreferrer"
                           onClick={() => void handleMarkWhatsappReminderSent(remAppt)}
-                          className="min-h-[38px] px-3 rounded-xl bg-[#15803D] hover:bg-[#166534] text-white text-xs font-semibold inline-flex items-center gap-1.5 whitespace-nowrap"
+                          className="min-h-[44px] px-3 rounded-xl bg-[#15803D] hover:bg-[#166534] text-white text-xs font-semibold inline-flex items-center gap-1.5 whitespace-nowrap"
                         >
                           <MessageCircle className="w-3.5 h-3.5" />
                           {remAppt.time} · {remAppt.patientName.split(' ')[0]}
@@ -1851,7 +1867,7 @@ export function ProfessionalDashboard({
                                 type="button"
                                 disabled={confirmingId === appt.id}
                                 onClick={() => void handleValidateDeposit15(appt)}
-                                className="flex-1 min-h-[38px] px-3 rounded-xl bg-[#15803D] hover:bg-[#166534] disabled:opacity-50 text-white text-xs font-semibold inline-flex items-center justify-center gap-1.5 whitespace-nowrap cursor-pointer"
+                                className="flex-1 min-h-[44px] px-3 rounded-xl bg-[#15803D] hover:bg-[#166534] disabled:opacity-50 text-white text-xs font-semibold inline-flex items-center justify-center gap-1.5 whitespace-nowrap cursor-pointer"
                               >
                                 <CheckCircle2 className="w-3.5 h-3.5" />
                                 {confirmingId === appt.id
@@ -1871,7 +1887,7 @@ export function ProfessionalDashboard({
                                 )}
                                 target="_blank"
                                 rel="noopener noreferrer"
-                                className="min-h-[38px] px-3 rounded-xl bg-slate-100 hover:bg-slate-200 text-[#0F1D3A] text-xs font-semibold inline-flex items-center justify-center gap-1.5"
+                                className="min-h-[44px] px-3 rounded-xl bg-slate-100 hover:bg-slate-200 text-[#0F1D3A] text-xs font-semibold inline-flex items-center justify-center gap-1.5"
                               >
                                 <MessageCircle className="w-3.5 h-3.5 text-[#15803D]" />
                                 WhatsApp
@@ -1882,7 +1898,7 @@ export function ProfessionalDashboard({
                                   setSelectedId(appt.id);
                                   setActiveTab('agenda');
                                 }}
-                                className="min-h-[38px] px-3 rounded-xl border border-slate-200 hover:bg-slate-50 text-slate-700 text-xs font-semibold cursor-pointer"
+                                className="min-h-[44px] px-3 rounded-xl border border-slate-200 hover:bg-slate-50 text-slate-700 text-xs font-semibold cursor-pointer"
                               >
                                 {tr(lang, 'Detalle', 'Detalhe')}
                               </button>
@@ -2411,7 +2427,7 @@ export function ProfessionalDashboard({
                             href={fallbackReminderGmailUrl}
                             target="_blank"
                             rel="noopener noreferrer"
-                            className="w-full min-h-[38px] px-3 rounded-xl bg-[#132B54] hover:bg-[#1B3B73] text-white text-xs font-semibold inline-flex items-center justify-center gap-1.5"
+                            className="w-full min-h-[44px] px-3 rounded-xl bg-[#132B54] hover:bg-[#1B3B73] text-white text-xs font-semibold inline-flex items-center justify-center gap-1.5"
                           >
                             <Mail className="w-3.5 h-3.5" />
                             {tr(lang, 'Abrir recordatorio en Gmail Web', 'Abrir lembrete no Gmail Web')}
@@ -2539,7 +2555,7 @@ export function ProfessionalDashboard({
                                     <button
                                       type="button"
                                       onClick={() => void handleCancelSelected()}
-                                      className="min-h-[38px] px-3 rounded-xl bg-red-600 text-white text-xs font-semibold cursor-pointer"
+                                      className="min-h-[44px] px-3 rounded-xl bg-red-600 text-white text-xs font-semibold cursor-pointer"
                                     >
                                       {tr(lang, 'Confirmar cancelación', 'Confirmar cancelamento')}
                                     </button>
@@ -2677,402 +2693,28 @@ export function ProfessionalDashboard({
 
 
 
-          {/* ==================== TAB 4: CONFIGURACIÓN ==================== */}
+          {/* ==================== TAB 6: CONFIGURACIÓN ==================== */}
           {activeTab === 'configuracoes' && (
-            <div
-              key="dash-config"
-              className="max-w-4xl bg-white border border-slate-200/90 rounded-2xl p-5 sm:p-7 space-y-6 tab-panel-enter"
-            >
-              <div>
-                <h2 className="text-base font-bold text-[#0F1D3A]">
-                  {tr(
-                    lang,
-                    'Configuración de la Barbería, País y Precios (15%)',
-                    'Configurações da Barbearia, País e Preços (15%)',
-                  )}
-                </h2>
-                <p className="text-xs text-slate-500 mt-0.5">
-                  {tr(
-                    lang,
-                    'Define los datos del local, el país/moneda activa (Brasil en Reales o Venezuela en Dólares) y edita libremente los precios independientes de cada país.',
-                    'Defina os dados da barbearia, o país/moeda ativa (Brasil em Reais ou Venezuela em Dólares) e edite livremente os valores independentes de cada país.',
-                  )}
-                </p>
-              </div>
-
-              <form onSubmit={handleSaveSettings} className="space-y-6">
-                {/* Shop Details */}
-                <div className="space-y-4">
-                  <div className="grid grid-cols-1 md:grid-cols-2 gap-3.5">
-                    <div>
-                      <label className="block text-xs font-semibold text-slate-700 mb-1">
-                        {tr(lang, 'Nombre de la barbería', 'Nome da barbearia')}
-                      </label>
-                      <input
-                        type="text"
-                        required
-                        disabled={!isAdmin}
-                        maxLength={LIMITS.clinicName}
-                        value={settingsForm.clinicName}
-                        onChange={(e) =>
-                          setSettingsForm((prev) => ({ ...prev, clinicName: e.target.value }))
-                        }
-                        className="w-full min-h-[44px] px-3.5 text-sm border border-slate-300 rounded-xl disabled:bg-slate-50"
-                      />
-                    </div>
-                    <div>
-                      <label className="block text-xs font-semibold text-slate-700 mb-1">
-                        {tr(
-                          lang,
-                          'WhatsApp de reservas y comprobantes',
-                          'WhatsApp de reservas e comprovantes',
-                        )}
-                      </label>
-                      <input
-                        type="text"
-                        required
-                        disabled={!isAdmin}
-                        maxLength={LIMITS.whatsapp}
-                        value={settingsForm.receptionWhatsapp}
-                        onChange={(e) =>
-                          setSettingsForm((prev) => ({
-                            ...prev,
-                            receptionWhatsapp: e.target.value,
-                          }))
-                        }
-                        className="w-full min-h-[44px] px-3.5 text-sm font-mono border border-slate-300 rounded-xl disabled:bg-slate-50"
-                      />
-                    </div>
-                  </div>
-
-                  <div className="grid grid-cols-1 md:grid-cols-2 gap-3.5">
-                    <div>
-                      <label className="block text-xs font-semibold text-slate-700 mb-1">
-                        {tr(lang, 'Dirección del local', 'Endereço da barbearia')}
-                      </label>
-                      <input
-                        type="text"
-                        disabled={!isAdmin}
-                        maxLength={LIMITS.address}
-                        value={settingsForm.address}
-                        onChange={(e) =>
-                          setSettingsForm((prev) => ({ ...prev, address: e.target.value }))
-                        }
-                        className="w-full min-h-[44px] px-3.5 text-sm border border-slate-300 rounded-xl disabled:bg-slate-50"
-                      />
-                    </div>
-                    <div>
-                      <label className="block text-xs font-semibold text-slate-700 mb-1">
-                        {tr(lang, 'Horario de atención', 'Horário de funcionamento')}
-                      </label>
-                      <input
-                        type="text"
-                        disabled={!isAdmin}
-                        maxLength={LIMITS.openingHours}
-                        value={settingsForm.openingHours}
-                        onChange={(e) =>
-                          setSettingsForm((prev) => ({ ...prev, openingHours: e.target.value }))
-                        }
-                        className="w-full min-h-[44px] px-3.5 text-sm border border-slate-300 rounded-xl disabled:bg-slate-50"
-                      />
-                    </div>
-                  </div>
-
-                  {/* PIX Key for Booking 15% Payment */}
-                  <div className="p-4 rounded-xl bg-[#EEF3FA] border border-[#132B54]/15 space-y-2">
-                    <label className="block text-xs font-bold text-[#132B54]">
-                      {tr(
-                        lang,
-                        'Clave PIX para pago de agendamiento (15%)',
-                        'Chave PIX para pagamento do agendamento (15%)',
-                      )}
-                    </label>
-                    <input
-                      type="text"
-                      disabled={!isAdmin}
-                      maxLength={80}
-                      value={regionalDraft.pixKey}
-                      onChange={(e) =>
-                        setRegionalDraft((prev) => ({ ...prev, pixKey: e.target.value }))
-                      }
-                      placeholder="pagos@barbershopstyle.com"
-                      className="w-full min-h-[44px] px-3.5 text-sm font-mono bg-white border border-slate-300 rounded-xl disabled:bg-slate-50"
-                    />
-                    <p className="text-[11px] text-slate-600">
-                      {tr(
-                        lang,
-                        'Se muestra al cliente con botón de copiar rápido durante la reserva y en las notificaciones de WhatsApp.',
-                        'Exibida ao cliente com botão de cópia rápida no agendamento e nas mensagens de WhatsApp.',
-                      )}
-                    </p>
-                  </div>
-                </div>
-
-                {/* COUNTRY, CURRENCY & INDEPENDENT EDITABLE PRICING */}
-                <div className="p-4 sm:p-5 rounded-2xl bg-slate-50 border border-slate-200/90 space-y-4">
-                  <div className="flex flex-wrap items-start justify-between gap-3">
-                    <div>
-                      <h3 className="text-sm font-bold text-[#0F1D3A] inline-flex items-center gap-2">
-                        <Globe className="w-4 h-4 text-[#C82333]" />
-                        {tr(
-                          lang,
-                          'País, Moneda y Precios Independientes',
-                          'País, Moeda e Preços Independentes',
-                        )}
-                      </h3>
-                      <p className="text-xs text-slate-500 mt-0.5">
-                        {tr(
-                          lang,
-                          'Por defecto se ajusta automáticamente según la ubicación del usuario, o puedes fijar Brasil (R$) o Venezuela ($).',
-                          'Por padrão ajusta-se automaticamente pela localização do usuário, ou você pode fixar Brasil (R$) ou Venezuela ($).',
-                        )}
-                      </p>
-                    </div>
-                    <span className="text-[11px] font-mono text-slate-600 bg-white px-2.5 py-1 rounded-lg border border-slate-200">
-                      {tr(lang, 'Ubicación detectada:', 'Localização detectada:')}{' '}
-                      <strong>{getRegionDisplayLabel(detectedRegion, lang)}</strong>
-                    </span>
-                  </div>
-
-                  {/* Region Mode Selector */}
-                  <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
-                    {(
-                      [
-                        {
-                          mode: 'auto' as const,
-                          title: tr(lang, 'Automático (ubicación)', 'Automático (localização)'),
-                          sub: tr(
-                            lang,
-                            `Predeterminado · Detecta BR o VE`,
-                            `Padrão · Detecta BR ou VE`,
-                          ),
-                        },
-                        {
-                          mode: 'BR' as const,
-                          title: 'Brasil · Reais (R$)',
-                          sub: tr(
-                            lang,
-                            'Portugués (BR) · Valores en R$',
-                            'Português (BR) · Valores em R$',
-                          ),
-                        },
-                        {
-                          mode: 'VE' as const,
-                          title: 'Venezuela · Dólares ($)',
-                          sub: tr(
-                            lang,
-                            'Español (VE) · Valores en USD $',
-                            'Espanhol (VE) · Valores em USD $',
-                          ),
-                        },
-                      ] as const
-                    ).map((opt) => {
-                      const active = regionalDraft.mode === opt.mode;
-                      return (
-                        <button
-                          key={opt.mode}
-                          type="button"
-                          disabled={!isAdmin}
-                          onClick={() => handleSelectRegionMode(opt.mode)}
-                          className={`p-3.5 rounded-xl border text-left transition-colors cursor-pointer disabled:opacity-60 ${
-                            active
-                              ? 'bg-[#132B54] border-[#132B54] text-white'
-                              : 'bg-white border-slate-200 hover:border-[#C82333] text-[#0F1D3A]'
-                          }`}
-                        >
-                          <p className="text-xs font-bold">{opt.title}</p>
-                          <p
-                            className={`text-[11px] mt-0.5 ${
-                              active ? 'text-blue-200' : 'text-slate-500'
-                            }`}
-                          >
-                            {opt.sub}
-                          </p>
-                        </button>
-                      );
-                    })}
-                  </div>
-
-                  {/* Independent Editable Price Tables (BR in Reais vs VE in Dollars) */}
-                  <div className="bg-white rounded-xl border border-slate-200 overflow-hidden">
-                    <div className="px-4 py-3 border-b border-slate-200 bg-slate-50/70 flex flex-wrap items-center justify-between gap-2">
-                      <div
-                        role="tablist"
-                        className="inline-flex p-1 bg-[#EEF3FA] border border-slate-200/80 rounded-xl gap-1"
-                      >
-                        <button
-                          role="tab"
-                          aria-selected={priceEditorTab === 'BR'}
-                          type="button"
-                          onClick={() => setPriceEditorTab('BR')}
-                          className={`min-h-[38px] px-4 rounded-lg text-xs font-semibold transition-all duration-150 cursor-pointer ${
-                            priceEditorTab === 'BR'
-                              ? 'bg-[#132B54] text-white shadow-xs'
-                              : 'text-slate-600 hover:text-[#132B54] hover:bg-white/80'
-                          }`}
-                        >
-                          {tr(lang, 'Precios Brasil (R$)', 'Preços Brasil (R$)')}
-                        </button>
-                        <button
-                          role="tab"
-                          aria-selected={priceEditorTab === 'VE'}
-                          type="button"
-                          onClick={() => setPriceEditorTab('VE')}
-                          className={`min-h-[38px] px-4 rounded-lg text-xs font-semibold transition-all duration-150 cursor-pointer ${
-                            priceEditorTab === 'VE'
-                              ? 'bg-[#132B54] text-white shadow-xs'
-                              : 'text-slate-600 hover:text-[#132B54] hover:bg-white/80'
-                          }`}
-                        >
-                          {tr(lang, 'Precios Venezuela ($)', 'Preços Venezuela ($)')}
-                        </button>
-                      </div>
-
-                      {isAdmin && (
-                        <button
-                          type="button"
-                          onClick={() => handleResetRegionalPrices(priceEditorTab)}
-                          className="text-[11px] font-semibold text-slate-600 hover:text-[#C82333] inline-flex items-center gap-1 cursor-pointer"
-                        >
-                          <RotateCcw className="w-3.5 h-3.5" />
-                          {tr(lang, 'Restaurar sugeridos', 'Restaurar sugeridos')}
-                        </button>
-                      )}
-                    </div>
-
-                    <div className="divide-y divide-slate-100">
-                      {BILINGUAL_SERVICES.map((svc) => {
-                        const editCurrency: CurrencyCode = priceEditorTab === 'BR' ? 'BRL' : 'USD';
-                        const currentVal =
-                          priceEditorTab === 'BR'
-                            ? regionalDraft.pricesBRL[svc.id] ?? DEFAULT_PRICES_BRL[svc.id]
-                            : regionalDraft.pricesUSD[svc.id] ?? DEFAULT_PRICES_USD[svc.id];
-                        const br = calculateDepositBreakdown(currentVal);
-                        const svcLabel = priceEditorTab === 'BR' ? svc.namePt : svc.nameEs;
-
-                        return (
-                          <div
-                            key={svc.id}
-                            className="px-4 py-3 flex flex-col sm:flex-row sm:items-center justify-between gap-3"
-                          >
-                            <div className="min-w-0">
-                              <p className="text-xs font-bold text-[#0F1D3A]">{svcLabel}</p>
-                              <p className="text-[11px] text-slate-500 font-mono">
-                                {svc.durationMin} min · 15%:{' '}
-                                <strong className="text-[#C82333]">
-                                  {formatCurrency(br.deposit15, editCurrency)}
-                                </strong>{' '}
-                                · Local 85%: {formatCurrency(br.balance85, editCurrency)}
-                              </p>
-                            </div>
-
-                            <div className="flex items-center gap-2 shrink-0">
-                              <span className="text-xs font-mono font-bold text-slate-500">
-                                {editCurrency === 'BRL' ? 'R$' : '$'}
-                              </span>
-                              <input
-                                type="number"
-                                step="0.50"
-                                min="1"
-                                max="9999"
-                                disabled={!isAdmin}
-                                aria-label={`${svcLabel} (${editCurrency})`}
-                                value={currentVal}
-                                onChange={(e) =>
-                                  handleUpdateServicePrice(priceEditorTab, svc.id, e.target.value)
-                                }
-                                className="w-28 min-h-[40px] px-3 text-sm font-mono font-bold text-right border border-slate-300 rounded-xl focus:outline-none focus:border-[#C82333] disabled:bg-slate-50"
-                              />
-                            </div>
-                          </div>
-                        );
-                      })}
-                    </div>
-                  </div>
-                </div>
-
-                {/* Payment instructions */}
-                <div>
-                  <div className="flex items-center justify-between gap-2 mb-1">
-                    <label className="block text-xs font-semibold text-slate-700">
-                      {tr(
-                        lang,
-                        'Instrucciones de pago del 15% de confirmación',
-                        'Instruções de pagamento dos 15% de confirmação',
-                      )}
-                    </label>
-                    {isAdmin && (
-                      <button
-                        type="button"
-                        onClick={() => {
-                          const targetReg: RegionCode =
-                            regionalDraft.mode === 'auto' ? detectedRegion : regionalDraft.mode;
-                          const targetLang: AppLanguage = targetReg === 'BR' ? 'pt-BR' : 'es-VE';
-                          setSettingsForm((prev) => ({
-                            ...prev,
-                            telemedicineInstructions: getDefaultPaymentInstructions(
-                              targetReg,
-                              targetLang,
-                            ),
-                          }));
-                        }}
-                        className="text-[11px] font-semibold text-[#C82333] hover:underline cursor-pointer"
-                      >
-                        {tr(lang, 'Usar texto sugerido del país', 'Usar texto sugerido do país')}
-                      </button>
-                    )}
-                  </div>
-                  <textarea
-                    rows={3}
-                    disabled={!isAdmin}
-                    maxLength={LIMITS.telemedicineInstructions}
-                    value={settingsForm.telemedicineInstructions}
-                    onChange={(e) =>
-                      setSettingsForm((prev) => ({
-                        ...prev,
-                        telemedicineInstructions: e.target.value,
-                      }))
-                    }
-                    placeholder={tr(
-                      lang,
-                      'Indica datos bancarios, Pago Móvil, Zelle, PIX o enlace para abonar el 15%...',
-                      'Informe chave PIX, dados bancários ou link para pagamento dos 15%...',
-                    )}
-                    className="w-full px-3.5 py-2.5 text-sm border border-slate-300 rounded-xl disabled:bg-slate-50"
-                  />
-                </div>
-
-                {isAdmin && (
-                  <div className="pt-3 border-t border-slate-100 flex flex-wrap items-center justify-between gap-3">
-                    <button
-                      type="submit"
-                      disabled={savingSettings}
-                      className="min-h-[46px] px-5 rounded-xl bg-[#C82333] hover:bg-[#A61B29] text-white text-sm font-semibold cursor-pointer"
-                    >
-                      {savingSettings
-                        ? tr(lang, 'Guardando...', 'Salvando...')
-                        : tr(lang, 'Guardar configuración y precios', 'Salvar configurações e preços')}
-                    </button>
-                    {IS_DEMO_MODE && (
-                      <button
-                        type="button"
-                        disabled={seedingDemo}
-                        onClick={() => void handleSeedDemo()}
-                        className="text-xs font-semibold text-slate-600 hover:text-[#0F1D3A] underline cursor-pointer"
-                      >
-                        {seedingDemo
-                          ? tr(lang, 'Cargando...', 'Carregando...')
-                          : tr(
-                              lang,
-                              `[DEMO] Cargar 3 citas de ejemplo (${currency})`,
-                              `[DEMO] Carregar 3 agendamentos de exemplo (${currency})`,
-                            )}
-                      </button>
-                    )}
-                  </div>
-                )}
-              </form>
-            </div>
+            <ShopSettingsTab
+              isAdmin={isAdmin}
+              isDemoMode={IS_DEMO_MODE}
+              lang={lang}
+              currency={currency}
+              detectedRegion={detectedRegion}
+              settingsForm={settingsForm}
+              regionalDraft={regionalDraft}
+              priceEditorTab={priceEditorTab}
+              savingSettings={savingSettings}
+              seedingDemo={seedingDemo}
+              onChangeSettingsForm={setSettingsForm}
+              onChangeRegionalDraft={setRegionalDraft}
+              onSelectRegionMode={handleSelectRegionMode}
+              onChangePriceEditorTab={setPriceEditorTab}
+              onUpdateServicePrice={handleUpdateServicePrice}
+              onResetRegionalPrices={handleResetRegionalPrices}
+              onSaveSettings={handleSaveSettings}
+              onSeedDemo={handleSeedDemo}
+            />
           )}
         </main>
       </div>
