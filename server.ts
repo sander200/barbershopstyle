@@ -1,9 +1,15 @@
 import 'dotenv/config';
-import express, { type Request, type Response } from 'express';
+import express, { type Express, type Request, type Response } from 'express';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import nodemailer from 'nodemailer';
+import {
+  createAsaasPixDeposit,
+  fetchAsaasPaymentStatus,
+  getAsaasConfig,
+  verifyAsaasWebhookToken,
+} from './server/asaas';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -13,6 +19,25 @@ const IS_PROD = process.env.NODE_ENV === 'production';
 const ADMIN_TOKEN_EMAIL = (process.env.ADMIN_TOKEN_EMAIL || 'beisander2@gmail.com')
   .trim()
   .toLowerCase();
+
+interface AsaasWebhookCacheEntry {
+  event: string;
+  status: string;
+  paid: boolean;
+  externalReference: string;
+  receivedAt: string;
+}
+
+const asaasWebhookCache = new Map<string, AsaasWebhookCacheEntry>();
+const ASAAS_CACHE_MAX_ENTRIES = 1000;
+
+function recordAsaasWebhookStatus(paymentId: string, entry: AsaasWebhookCacheEntry): void {
+  if (asaasWebhookCache.size >= ASAAS_CACHE_MAX_ENTRIES) {
+    const oldest = asaasWebhookCache.keys().next().value;
+    if (oldest) asaasWebhookCache.delete(oldest);
+  }
+  asaasWebhookCache.set(paymentId, entry);
+}
 
 interface FirebaseAppletConfig {
   projectId: string;
@@ -499,7 +524,7 @@ function buildReminderEmailContent(params: {
   return { subject, textBody, htmlBody };
 }
 
-async function startServer() {
+export async function createApp(options?: { skipStatic?: boolean }): Promise<Express> {
   const app = express();
   app.disable('x-powered-by');
   app.set('trust proxy', 1);
@@ -524,7 +549,10 @@ async function startServer() {
         res.setHeader('Access-Control-Allow-Origin', origin);
         res.setHeader('Vary', 'Origin');
         res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
-        res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization, X-Cron-Secret');
+        res.setHeader(
+          'Access-Control-Allow-Headers',
+          'Content-Type, Authorization, X-Cron-Secret, asaas-access-token',
+        );
         res.setHeader('Access-Control-Max-Age', '600');
       }
       if (req.method === 'OPTIONS') {
@@ -539,12 +567,15 @@ async function startServer() {
   app.use(express.json({ limit: '32kb' }));
 
   app.get('/api/health', (_req, res) => {
+    const asaas = getAsaasConfig();
     res.json({
       ok: true,
       emailConfigured: Boolean(
         (process.env.SMTP_USER && process.env.SMTP_PASS) || process.env.RESEND_API_KEY,
       ),
       cronConfigured: Boolean((process.env.CRON_SECRET || '').trim()),
+      asaasConfigured: asaas.env !== 'none',
+      asaasEnv: asaas.env,
     });
   });
 
@@ -751,36 +782,193 @@ async function startServer() {
     });
   });
 
-  if (!IS_PROD) {
-    const { createServer: createViteServer } = await import('vite');
-    const vite = await createViteServer({
-      server: { middlewareMode: true },
-      appType: 'spa',
+  // Asaas PIX 15% Deposit Billing (Brasil / BRL) — Authenticated client endpoint
+  app.post('/api/payments/asaas/create-deposit', async (req: Request, res: Response) => {
+    const ip = req.ip || 'unknown';
+    if (!checkRateLimit('asaas-create', ip, 10, 10 * 60 * 1000)) {
+      res.status(429).json({
+        ok: false,
+        code: 'RATE_LIMITED',
+        error: 'Muitas tentativas recentes. Aguarde alguns minutos e tente novamente.',
+      });
+      return;
+    }
+
+    const verifiedUser = await verifyFirebaseIdToken(req);
+    if (!verifiedUser) {
+      res.status(401).json({
+        ok: false,
+        code: 'UNAUTHORIZED',
+        error: 'Autenticação necessária para gerar cobrança PIX no Asaas.',
+      });
+      return;
+    }
+
+    const appointmentId = cleanHeaderString(req.body?.appointmentId, 128);
+    const protocol = cleanHeaderString(req.body?.protocol, 32);
+    const shopName = cleanHeaderString(req.body?.shopName, 100) || 'Barbershopstyle';
+    const serviceName = cleanHeaderString(req.body?.serviceName, 100) || 'Serviço de Barbearia';
+    const customerName = cleanHeaderString(req.body?.customerName, 100);
+    const customerPhone = cleanHeaderString(req.body?.customerPhone, 24);
+    const customerCpfCnpj = cleanString(req.body?.customerCpfCnpj, 24);
+    const deposit15Brl = Number(req.body?.deposit15Brl);
+    const dueDate = cleanHeaderString(req.body?.dueDate, 10);
+
+    if (!appointmentId || !protocol || customerName.length < 2 || !Number.isFinite(deposit15Brl)) {
+      res.status(400).json({
+        ok: false,
+        code: 'INVALID_PAYLOAD',
+        error: 'Dados incompletos para gerar a cobrança PIX de 15%.',
+      });
+      return;
+    }
+
+    const result = await createAsaasPixDeposit({
+      appointmentId,
+      protocol,
+      shopName,
+      serviceName,
+      customerName,
+      customerEmail: verifiedUser.email,
+      customerPhone,
+      customerCpfCnpj,
+      deposit15Brl,
+      dueDate,
     });
-    app.use(vite.middlewares);
-  } else {
-    const distDir = path.resolve(__dirname, 'dist');
-    app.use(
-      '/assets',
-      express.static(path.join(distDir, 'assets'), {
-        maxAge: '365d',
-        immutable: true,
-      }),
-    );
-    app.use(express.static(distDir));
-    app.get('*', (_req, res) => {
-      const indexFile = path.join(distDir, 'index.html');
-      if (fs.existsSync(indexFile)) {
-        res.sendFile(indexFile);
-      } else {
-        res.status(404).send('Not found');
-      }
+
+    if (!result.ok) {
+      const status =
+        result.code === 'ASAAS_NOT_CONFIGURED'
+          ? 503
+          : result.code === 'ASAAS_MIN_VALUE' ||
+              result.code === 'ASAAS_CPF_REQUIRED' ||
+              result.code === 'ASAAS_INVALID_CPF'
+            ? 400
+            : 502;
+      res.status(status).json(result);
+      return;
+    }
+
+    res.json(result);
+  });
+
+  // Asaas PIX Payment Status Check — Authenticated endpoint
+  app.get('/api/payments/asaas/status/:paymentId', async (req: Request, res: Response) => {
+    const ip = req.ip || 'unknown';
+    if (!checkRateLimit('asaas-status', ip, 30, 10 * 60 * 1000)) {
+      res.status(429).json({ ok: false, code: 'RATE_LIMITED' });
+      return;
+    }
+
+    const verifiedUser = await verifyFirebaseIdToken(req);
+    if (!verifiedUser) {
+      res.status(401).json({ ok: false, code: 'UNAUTHORIZED' });
+      return;
+    }
+
+    const rawParam = req.params.paymentId;
+    const paymentId = cleanHeaderString(Array.isArray(rawParam) ? rawParam[0] : rawParam, 64);
+    const cached = asaasWebhookCache.get(paymentId);
+    if (cached && cached.paid) {
+      res.json({
+        ok: true,
+        paymentId,
+        status: cached.status,
+        paid: true,
+        externalReference: cached.externalReference,
+        source: 'webhook-cache',
+      });
+      return;
+    }
+
+    const live = await fetchAsaasPaymentStatus(paymentId);
+    res.status(live.ok ? 200 : 400).json(live);
+  });
+
+  // Asaas Webhook Receiver — Strictly verified via timing-safe asaas-access-token header
+  app.post('/api/webhooks/asaas', (req: Request, res: Response) => {
+    const token = (req.get('asaas-access-token') || '').trim();
+    if (!verifyAsaasWebhookToken(token)) {
+      res.status(401).json({ received: false, error: 'Invalid Asaas webhook token.' });
+      return;
+    }
+
+    const event = cleanHeaderString(req.body?.event, 64);
+    const payment = req.body?.payment || {};
+    const paymentId = cleanHeaderString(payment?.id, 64);
+    const paymentStatus = cleanHeaderString(payment?.status, 32) || event;
+    const externalReference = cleanHeaderString(payment?.externalReference, 128);
+
+    if (!event || !paymentId) {
+      res.status(400).json({ received: false, error: 'Missing event or payment id.' });
+      return;
+    }
+
+    const paid =
+      event === 'PAYMENT_RECEIVED' ||
+      event === 'PAYMENT_CONFIRMED' ||
+      paymentStatus === 'RECEIVED' ||
+      paymentStatus === 'CONFIRMED';
+
+    recordAsaasWebhookStatus(paymentId, {
+      event,
+      status: paymentStatus,
+      paid,
+      externalReference,
+      receivedAt: new Date().toISOString(),
     });
+
+    res.json({
+      received: true,
+      event,
+      paymentId,
+      externalReference,
+      paid,
+    });
+  });
+
+  if (!options?.skipStatic) {
+    if (!IS_PROD) {
+      const { createServer: createViteServer } = await import('vite');
+      const vite = await createViteServer({
+        server: { middlewareMode: true },
+        appType: 'spa',
+      });
+      app.use(vite.middlewares);
+    } else {
+      const distDir = path.resolve(__dirname, 'dist');
+      app.use(
+        '/assets',
+        express.static(path.join(distDir, 'assets'), {
+          maxAge: '365d',
+          immutable: true,
+        }),
+      );
+      app.use(express.static(distDir));
+      app.get('*', (_req, res) => {
+        const indexFile = path.join(distDir, 'index.html');
+        if (fs.existsSync(indexFile)) {
+          res.sendFile(indexFile);
+        } else {
+          res.status(404).send('Not found');
+        }
+      });
+    }
   }
 
+  return app;
+}
+
+async function startServer() {
+  const app = await createApp();
   app.listen(PORT, '0.0.0.0', () => {
     console.log(`Barbershopstyle server listening on http://0.0.0.0:${PORT}`);
   });
 }
 
-void startServer();
+const isDirectEntry =
+  Boolean(process.argv[1]) && path.resolve(process.argv[1]) === path.resolve(__filename);
+
+if (isDirectEntry) {
+  void startServer();
+}

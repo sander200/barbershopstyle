@@ -31,3 +31,11 @@ services:
         sync: false
       - key: SMTP_PASS
         sync: false
+      - key: ASAAS_ENV
+        value: sandbox
+      - key: ASAAS_SANDBOX_API_KEY
+        sync: false
+      - key: ASAAS_API_KEY
+        sync: false
+      - key: ASAAS_WEBHOOK_TOKEN
+        sync: false
