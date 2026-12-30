@@ -51,6 +51,7 @@ import { ProfessionalDashboard } from './components/ProfessionalDashboard';
 const AdminApp = lazy(() => import('./components/AdminApp'));
 
 const STANDALONE_ADMIN_MODE = import.meta.env.VITE_ADMIN_APP === 'true';
+const IS_DEMO_MODE = import.meta.env.VITE_DEMO_MODE === 'true';
 
 type AppView = 'patient' | 'staff-login' | 'staff-dashboard' | 'admin';
 
@@ -129,7 +130,9 @@ function BarbershopstyleApp() {
 
   const [clinicSettings, setClinicSettings] = useState<ClinicSettings>(DEFAULT_CLINIC_SETTINGS);
   const [barbershops, setBarbershops] = useState<Barbershop[]>([DEFAULT_BARBERSHOP]);
-  const [professionals, setProfessionals] = useState<Professional[]>(DEFAULT_PROFESSIONALS);
+  const [professionals, setProfessionals] = useState<Professional[]>(() =>
+    IS_DEMO_MODE ? DEFAULT_PROFESSIONALS : [],
+  );
   const [clinicInitialized, setClinicInitialized] = useState(false);
   const [pendingConfirmAppointmentId, setPendingConfirmAppointmentId] = useState<string | null>(() =>
     getConfirmParamFromLocation(),
@@ -150,9 +153,13 @@ function BarbershopstyleApp() {
 
   const primaryShop = registeredShops[0];
   const primaryShopSlug = primaryShop?.slug || normalizeShopSlug(clinicSettings.clinicName);
-  const [activeShopSlug, setActiveShopSlug] = useState<string>(() => {
+  const [activeShopKey, setActiveShopKey] = useState<string>(() => {
     try {
-      return window.localStorage.getItem('barbershopstyle_active_shop') || '';
+      return (
+        window.localStorage.getItem('barbershopstyle_active_shop_id') ||
+        window.localStorage.getItem('barbershopstyle_active_shop') ||
+        ''
+      );
     } catch {
       return '';
     }
@@ -177,21 +184,19 @@ function BarbershopstyleApp() {
     void fetchClientProfile(user.uid).then((profile) => {
       if (!active || !profile) return;
       const slugMap = new Map(registeredShops.map((s) => [s.shopId, s.slug]));
-      const remoteSlugs = (profile.adheredShopIds || [])
-        .map((id) => slugMap.get(id) || id)
-        .filter(Boolean);
-      if (remoteSlugs.length > 0) {
+      const remoteEntries = (profile.adheredShopIds || []).flatMap((id) => {
+        const slug = slugMap.get(id);
+        return slug ? [id, slug] : [id];
+      });
+      if (remoteEntries.length > 0) {
         setClientMemberShopSlugs((prev) => {
-          const next = Array.from(new Set([...prev, ...remoteSlugs]));
+          const next = Array.from(new Set([...prev, ...remoteEntries]));
           saveClientShopSlugs(membershipKey, next);
           return next;
         });
       }
       if (profile.preferredShopId) {
-        const preferredSlug = slugMap.get(profile.preferredShopId);
-        if (preferredSlug) {
-          setActiveShopSlug((prev) => prev || preferredSlug);
-        }
+        setActiveShopKey((prev) => prev || profile.preferredShopId);
       }
     });
     return () => {
@@ -201,7 +206,7 @@ function BarbershopstyleApp() {
 
   const activeShop = useMemo<BarbershopProfile>(() => {
     const matched = registeredShops.find(
-      (s) => s.slug === activeShopSlug || s.shopId === activeShopSlug,
+      (s) => s.shopId === activeShopKey || s.slug === activeShopKey,
     );
     if (matched) return matched;
     return (
@@ -226,7 +231,7 @@ function BarbershopstyleApp() {
     );
   }, [
     registeredShops,
-    activeShopSlug,
+    activeShopKey,
     clinicSettings,
     primaryShopSlug,
     legacyRegionalConfig,
@@ -272,21 +277,23 @@ function BarbershopstyleApp() {
   const handleConfirmShopAdherence = useCallback(
     (shopSlugOrId: string) => {
       const matched = registeredShops.find(
-        (s) => s.slug === shopSlugOrId || s.shopId === shopSlugOrId,
+        (s) => s.shopId === shopSlugOrId || s.slug === shopSlugOrId,
       );
+      const targetShopId = matched?.shopId || shopSlugOrId;
       const targetSlug = matched?.slug || shopSlugOrId;
-      const next = Array.from(new Set([...clientMemberShopSlugs, targetSlug]));
+      const next = Array.from(new Set([...clientMemberShopSlugs, targetShopId, targetSlug]));
       setClientMemberShopSlugs(next);
       saveClientShopSlugs(membershipKey, next);
-      setActiveShopSlug(targetSlug);
+      setActiveShopKey(targetShopId);
       try {
+        window.localStorage.setItem('barbershopstyle_active_shop_id', targetShopId);
         window.localStorage.setItem('barbershopstyle_active_shop', targetSlug);
       } catch {
         // Ignore storage error
       }
       if (user) {
         const shopIds = next
-          .map((slug) => registeredShops.find((s) => s.slug === slug || s.shopId === slug)?.shopId)
+          .map((key) => registeredShops.find((s) => s.shopId === key || s.slug === key)?.shopId)
           .filter((id): id is string => Boolean(id));
         const preferredShopId = matched?.shopId || DEFAULT_SHOP_ID;
         void saveClientProfile(user.uid, preferredShopId, [...shopIds, preferredShopId]);
@@ -306,10 +313,10 @@ function BarbershopstyleApp() {
           s.shopId === trimmed ||
           s.shopName.toLowerCase() === trimmed.toLowerCase(),
       );
-      const targetSlug = matched ? matched.slug : primaryShopSlug;
-      handleConfirmShopAdherence(targetSlug);
+      const targetKey = matched ? matched.shopId : primaryShop?.shopId || primaryShopSlug;
+      handleConfirmShopAdherence(targetKey);
     },
-    [registeredShops, primaryShopSlug, handleConfirmShopAdherence],
+    [registeredShops, primaryShop?.shopId, primaryShopSlug, handleConfirmShopAdherence],
   );
 
   useEffect(() => {
@@ -356,7 +363,7 @@ function BarbershopstyleApp() {
         setBarbershops(shops);
         setClinicInitialized(true);
       }
-      if (profs.length > 0) {
+      if (profs.length > 0 || !IS_DEMO_MODE) {
         setProfessionals(profs);
       }
     } catch {
@@ -481,9 +488,7 @@ function BarbershopstyleApp() {
       setView('staff-dashboard');
       return;
     }
-    if (!user || (user.emailVerified && user.email?.toLowerCase() === BOOTSTRAP_ADMIN_EMAIL)) {
-      setView('staff-login');
-    }
+    setView('staff-login');
   };
 
   const handleStaffAuthenticated = (member: StaffMember) => {
@@ -583,7 +588,7 @@ function BarbershopstyleApp() {
           activeShop={activeShop}
           clientMemberShopSlugs={clientMemberShopSlugs}
           pixKey={activeShop.pixKey || activeRegionalConfig.pixKey}
-          professionals={activeShop.barbers.length > 0 ? activeShop.barbers : professionals}
+          professionals={activeShop.barbers}
           services={localizedServices}
           lang={lang}
           region={effectiveRegion}
@@ -630,6 +635,7 @@ function BarbershopstyleApp() {
             isAdmin={isAdmin}
             isMasterAdmin={isMasterAdmin}
             activeShop={staffShop}
+            barbershops={barbershops}
             clinicSettings={staffClinicSettings}
             services={localizedServices}
             regionalConfig={staffRegionalConfig}
@@ -640,7 +646,7 @@ function BarbershopstyleApp() {
             onChangeLang={setManualLang}
             onSettingsUpdated={handleSettingsUpdated}
             onBarbershopSaved={() => void refreshPublicCatalog()}
-            onProfessionalsUpdated={(updated) => setProfessionals(updated)}
+            onProfessionalsUpdated={() => void refreshPublicCatalog()}
             onBackToPatient={handleReturnToPatient}
             onSignOut={handleSignOut}
             onNotify={notify}

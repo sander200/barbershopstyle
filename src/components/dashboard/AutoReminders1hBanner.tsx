@@ -108,7 +108,7 @@ export function AutoReminders1hBanner({
                   target="_blank"
                   rel="noopener noreferrer"
                   onClick={() => onMarkWhatsappSent(appt.id)}
-                  className="min-h-[34px] px-3 rounded-lg bg-[#15803D] hover:bg-[#166534] text-white font-semibold inline-flex items-center gap-1.5"
+                  className="min-h-[44px] px-3.5 rounded-lg bg-[#15803D] hover:bg-[#166534] text-white font-semibold inline-flex items-center gap-1.5"
                 >
                   <MessageCircle className="w-3.5 h-3.5" />
                   WhatsApp
@@ -116,7 +116,7 @@ export function AutoReminders1hBanner({
                 <button
                   type="button"
                   onClick={() => onSendEmailNow(appt)}
-                  className="min-h-[34px] px-2.5 rounded-lg bg-[#132B54] hover:bg-[#1B3B73] text-white font-semibold inline-flex items-center gap-1 cursor-pointer"
+                  className="min-h-[44px] px-3 rounded-lg bg-[#132B54] hover:bg-[#1B3B73] text-white font-semibold inline-flex items-center gap-1 cursor-pointer"
                   title={tr(lang, 'Enviar recordatorio por correo', 'Enviar lembrete por e-mail')}
                 >
                   <Mail className="w-3.5 h-3.5" />

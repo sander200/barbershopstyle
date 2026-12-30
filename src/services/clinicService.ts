@@ -7,6 +7,7 @@ import {
   limit,
   onSnapshot,
   query,
+  runTransaction,
   serverTimestamp,
   setDoc,
   Timestamp,
@@ -24,6 +25,49 @@ import {
   type User,
 } from 'firebase/auth';
 import { auth, db, handleFirestoreError, OperationType } from '../firebase';
+
+const IS_DEMO_MODE = import.meta.env.VITE_DEMO_MODE === 'true';
+
+export function resolveApiBaseUrl(): string {
+  const configured = (import.meta.env.VITE_API_BASE_URL || '').trim().replace(/\/+$/, '');
+  if (configured && /^https?:\/\//i.test(configured)) {
+    return configured;
+  }
+  return '';
+}
+
+export function resolvePublicAppOrigin(): string {
+  const configured = (import.meta.env.VITE_PUBLIC_APP_URL || '').trim().replace(/\/+$/, '');
+  if (configured && /^https?:\/\//i.test(configured)) {
+    return configured;
+  }
+  if (typeof window !== 'undefined' && window.location.origin.startsWith('http')) {
+    const host = window.location.hostname;
+    if (host !== 'localhost' && host !== '127.0.0.1') {
+      return window.location.origin.replace(/\/+$/, '');
+    }
+    if (import.meta.env.DEV) {
+      return window.location.origin.replace(/\/+$/, '');
+    }
+  }
+  return '';
+}
+
+async function buildApiHeaders(user?: User | null): Promise<Record<string, string>> {
+  const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+  const targetUser = user || auth.currentUser;
+  if (targetUser) {
+    try {
+      const token = await targetUser.getIdToken();
+      if (token) {
+        headers.Authorization = `Bearer ${token}`;
+      }
+    } catch {
+      // Proceed without token if unavailable
+    }
+  }
+  return headers;
+}
 import {
   BARBER_SERVICES,
   BOOTSTRAP_ADMIN_EMAIL,
@@ -499,14 +543,16 @@ export async function ensureClinicInitializedForAdmin(user: User): Promise<boole
         updatedAt: serverTimestamp(),
       });
 
-      for (const prof of DEFAULT_PROFESSIONALS) {
-        const { id, ...rest } = prof;
-        batch.set(doc(db, 'professionals', id), {
-          ...rest,
-          shopId: rest.shopId || DEFAULT_SHOP_ID,
-          createdAt: serverTimestamp(),
-          updatedAt: serverTimestamp(),
-        });
+      if (IS_DEMO_MODE) {
+        for (const prof of DEFAULT_PROFESSIONALS) {
+          const { id, ...rest } = prof;
+          batch.set(doc(db, 'professionals', id), {
+            ...rest,
+            shopId: rest.shopId || DEFAULT_SHOP_ID,
+            createdAt: serverTimestamp(),
+            updatedAt: serverTimestamp(),
+          });
+        }
       }
     }
 
@@ -678,7 +724,11 @@ export async function verifyProfessionalEmailAndKey(
       return { success: true, member: staff };
     }
 
-    const assignedRole: StaffRole = isBootstrappedOwner ? 'admin' : 'doctor';
+    const assignedRole: StaffRole = isBootstrappedOwner
+      ? 'admin'
+      : keyData.role === 'admin'
+        ? 'admin'
+        : 'doctor';
     const assignedShopId = sanitizeText(keyData.shopId || DEFAULT_SHOP_ID, 128) || DEFAULT_SHOP_ID;
     const newStaff: Omit<StaffMember, 'createdAt' | 'updatedAt'> = {
       uid: user.uid,
@@ -694,19 +744,21 @@ export async function verifyProfessionalEmailAndKey(
       active: true,
     };
 
-    await setDoc(staffRef, {
+    const batch = writeBatch(db);
+    batch.set(staffRef, {
       ...newStaff,
       createdAt: serverTimestamp(),
       updatedAt: serverTimestamp(),
     });
 
     if (keyData.singleUse) {
-      await updateDoc(doc(db, 'accessKeys', keyHash), {
+      batch.update(doc(db, 'accessKeys', keyHash), {
         active: false,
         usedByUid: user.uid,
         updatedAt: serverTimestamp(),
-      }).catch(() => null);
+      });
     }
+    await batch.commit();
 
     return { success: true, member: newStaff as StaffMember };
   } catch (err) {
@@ -899,17 +951,25 @@ export async function redeemProfessionalRecoveryToken(
     const existingStaff = await getDoc(staffRef);
     if (existingStaff.exists()) {
       const current = existingStaff.data() as StaffMember;
-      await updateDoc(staffRef, {
+      if (!current.active) {
+        return {
+          success: false,
+          error: 'Tu acceso profesional fue desactivado por la administración.',
+        };
+      }
+      const batch = writeBatch(db);
+      batch.update(staffRef, {
         accessKeyHash: keyHash,
         updatedAt: serverTimestamp(),
       });
       if (keyData.singleUse) {
-        await updateDoc(doc(db, 'accessKeys', keyHash), {
+        batch.update(doc(db, 'accessKeys', keyHash), {
           active: false,
           usedByUid: user.uid,
           updatedAt: serverTimestamp(),
-        }).catch(() => null);
+        });
       }
+      await batch.commit();
       return {
         success: true,
         member: { ...current, accessKeyHash: keyHash, active: true },
@@ -918,7 +978,11 @@ export async function redeemProfessionalRecoveryToken(
     }
 
     const isBootstrappedOwner = normalizedUserEmail === BOOTSTRAP_ADMIN_EMAIL;
-    const assignedRole: StaffRole = isBootstrappedOwner ? 'admin' : 'doctor';
+    const assignedRole: StaffRole = isBootstrappedOwner
+      ? 'admin'
+      : keyData.role === 'admin'
+        ? 'admin'
+        : 'doctor';
     const assignedShopId = sanitizeText(keyData.shopId || DEFAULT_SHOP_ID, 128) || DEFAULT_SHOP_ID;
     const newStaff: Omit<StaffMember, 'createdAt' | 'updatedAt'> = {
       uid: user.uid,
@@ -934,18 +998,20 @@ export async function redeemProfessionalRecoveryToken(
       active: true,
     };
 
-    await setDoc(staffRef, {
+    const batch = writeBatch(db);
+    batch.set(staffRef, {
       ...newStaff,
       createdAt: serverTimestamp(),
       updatedAt: serverTimestamp(),
     });
     if (keyData.singleUse) {
-      await updateDoc(doc(db, 'accessKeys', keyHash), {
+      batch.update(doc(db, 'accessKeys', keyHash), {
         active: false,
         usedByUid: user.uid,
         updatedAt: serverTimestamp(),
-      }).catch(() => null);
+      });
     }
+    await batch.commit();
     return { success: true, member: newStaff as StaffMember, hashHex: keyHash };
   } catch (err) {
     handleFirestoreError(err, OperationType.WRITE, staffPath);
@@ -1140,28 +1206,42 @@ export async function blockScheduleSlots(params: {
   const batch = writeBatch(db);
   for (const c of candidates) {
     const slotRef = doc(db, 'bookedSlots', c.slotId);
+    let existingSlot: BookedSlot | null = null;
     try {
       const snap = await getDoc(slotRef);
-      if (snap.exists() && (snap.data() as BookedSlot).status === 'reserved') {
-        skippedReserved += 1;
-        continue;
+      if (snap.exists()) {
+        existingSlot = snap.data() as BookedSlot;
+        if (existingSlot.status === 'reserved') {
+          skippedReserved += 1;
+          continue;
+        }
       }
     } catch {
       // Proceed if not found
     }
 
-    batch.set(slotRef, {
-      shopId,
-      professionalId: params.professionalId,
-      date: c.date,
-      time: c.time,
-      patientUid: params.staffUid,
-      appointmentId: 'blocked',
-      status: 'blocked' as const,
-      blockReason: cleanReason,
-      createdAt: serverTimestamp(),
-      updatedAt: serverTimestamp(),
-    });
+    if (existingSlot) {
+      batch.update(slotRef, {
+        status: 'blocked' as const,
+        blockReason: cleanReason,
+        patientUid: params.staffUid,
+        appointmentId: 'blocked',
+        updatedAt: serverTimestamp(),
+      });
+    } else {
+      batch.set(slotRef, {
+        shopId,
+        professionalId: params.professionalId,
+        date: c.date,
+        time: c.time,
+        patientUid: params.staffUid,
+        appointmentId: 'blocked',
+        status: 'blocked' as const,
+        blockReason: cleanReason,
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+    }
     blockedCount += 1;
   }
 
@@ -1203,9 +1283,9 @@ export interface CreateBarberBookingInput {
 }
 
 /**
- * Atomically creates a new barbershop appointment + reserved slot(s).
+ * Atomically creates a new barbershop appointment + reserved slot(s) inside a Firestore transaction.
  * Combos automatically lock TWO consecutive 30-minute intervals in `bookedSlots`.
- * Every new appointment starts in `scheduled` ("Pendiente de pago (15%)")
+ * Every new appointment starts in `scheduled` / `triage_completed` ("Pendiente de pago (15%)")
  * until the barber validates the 15% confirmation payment from their dashboard.
  */
 export async function createAppointmentAtomic(
@@ -1213,33 +1293,6 @@ export async function createAppointmentAtomic(
 ): Promise<Appointment> {
   const slotsRequired = getRequiredSlotsCount(input.service);
   const occupiedTimes = getOccupiedSlotsForTime(input.time, slotsRequired);
-
-  for (const slotTime of occupiedTimes) {
-    const slotId = makeSlotDocId(input.professional.id, input.date, slotTime);
-    const slotRef = doc(db, 'bookedSlots', slotId);
-    try {
-      const slotSnap = await getDoc(slotRef);
-      if (slotSnap.exists()) {
-        const existingStatus = (slotSnap.data() as BookedSlot).status;
-        if (existingStatus === 'reserved' || existingStatus === 'blocked') {
-          throw new Error(existingStatus === 'blocked' ? 'SLOT_BLOCKED' : 'SLOT_TAKEN');
-        }
-      }
-    } catch (err) {
-      if (err instanceof Error && (err.message === 'SLOT_TAKEN' || err.message === 'SLOT_BLOCKED')) {
-        throw new Error(
-          err.message === 'SLOT_BLOCKED'
-            ? slotsRequired === 2
-              ? `El combo requiere 2 horarios seguidos (${occupiedTimes.join(' y ')}), pero ${slotTime} está bloqueado. Elige otro inicio.`
-              : 'Este horario está bloqueado por el barbero. Elige otro horario disponible.'
-            : slotsRequired === 2
-              ? `El combo requiere 2 horarios seguidos (${occupiedTimes.join(' y ')}), pero ${slotTime} ya fue reservado. Elige otro inicio.`
-              : 'Este horario acaba de ser reservado por otro cliente. Elige otro horario disponible.',
-        );
-      }
-      handleFirestoreError(err, OperationType.GET, `bookedSlots/${slotId}`);
-    }
-  }
 
   const appointmentId = `appt_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 7)}`;
   const protocol = generateProtocol();
@@ -1285,23 +1338,56 @@ export async function createAppointmentAtomic(
   };
 
   try {
-    const batch = writeBatch(db);
-    batch.set(doc(db, 'appointments', appointmentId), appointmentDoc);
-    for (const slotTime of occupiedTimes) {
-      const slotId = makeSlotDocId(input.professional.id, input.date, slotTime);
-      batch.set(doc(db, 'bookedSlots', slotId), {
-        shopId,
-        professionalId: input.professional.id,
-        date: input.date,
-        time: slotTime,
-        patientUid: input.patientUid,
-        appointmentId,
-        status: 'reserved' as const,
-        createdAt: serverTimestamp(),
-        updatedAt: serverTimestamp(),
-      });
-    }
-    await batch.commit();
+    await runTransaction(db, async (tx) => {
+      const slotChecks: Array<{
+        slotTime: string;
+        slotRef: ReturnType<typeof doc>;
+        exists: boolean;
+      }> = [];
+
+      // Read all required slots first (Firestore transactions require all reads before writes)
+      for (const slotTime of occupiedTimes) {
+        const slotId = makeSlotDocId(input.professional.id, input.date, slotTime);
+        const slotRef = doc(db, 'bookedSlots', slotId);
+        const slotSnap = await tx.get(slotRef);
+        if (slotSnap.exists()) {
+          const existingStatus = (slotSnap.data() as BookedSlot).status;
+          if (existingStatus === 'reserved' || existingStatus === 'blocked') {
+            throw new Error(
+              existingStatus === 'blocked'
+                ? `SLOT_BLOCKED|${slotTime}`
+                : `SLOT_TAKEN|${slotTime}`,
+            );
+          }
+        }
+        slotChecks.push({ slotTime, slotRef, exists: slotSnap.exists() });
+      }
+
+      tx.set(doc(db, 'appointments', appointmentId), appointmentDoc);
+      for (const check of slotChecks) {
+        if (check.exists) {
+          tx.update(check.slotRef, {
+            shopId,
+            patientUid: input.patientUid,
+            appointmentId,
+            status: 'reserved' as const,
+            updatedAt: serverTimestamp(),
+          });
+        } else {
+          tx.set(check.slotRef, {
+            shopId,
+            professionalId: input.professional.id,
+            date: input.date,
+            time: check.slotTime,
+            patientUid: input.patientUid,
+            appointmentId,
+            status: 'reserved' as const,
+            createdAt: serverTimestamp(),
+            updatedAt: serverTimestamp(),
+          });
+        }
+      }
+    });
 
     return {
       id: appointmentId,
@@ -1310,6 +1396,18 @@ export async function createAppointmentAtomic(
       updatedAt: undefined,
     };
   } catch (err) {
+    if (err instanceof Error && (err.message.startsWith('SLOT_TAKEN|') || err.message.startsWith('SLOT_BLOCKED|'))) {
+      const [code, slotTime] = err.message.split('|');
+      throw new Error(
+        code === 'SLOT_BLOCKED'
+          ? slotsRequired === 2
+            ? `El combo requiere 2 horarios seguidos (${occupiedTimes.join(' y ')}), pero ${slotTime} está bloqueado. Elige otro inicio.`
+            : 'Este horario está bloqueado por el barbero. Elige otro horario disponible.'
+          : slotsRequired === 2
+            ? `El combo requiere 2 horarios seguidos (${occupiedTimes.join(' y ')}), pero ${slotTime} ya fue reservado. Elige otro inicio.`
+            : 'Este horario acaba de ser reservado por otro cliente. Elige otro horario disponible.',
+      );
+    }
     handleFirestoreError(err, OperationType.CREATE, `appointments/${appointmentId}`);
   }
 }
@@ -1379,16 +1477,24 @@ export async function cancelAppointmentAtomic(appointment: Appointment): Promise
   const pricing = extractServicePricing(appointment);
   const occupiedTimes = getOccupiedSlotsForTime(appointment.time, pricing.slotsRequired);
   try {
-    const batch = writeBatch(db);
-    batch.update(doc(db, 'appointments', appointment.id), {
-      status: 'cancelled',
-      updatedAt: serverTimestamp(),
+    await runTransaction(db, async (tx) => {
+      const existingSlotRefs: ReturnType<typeof doc>[] = [];
+      for (const slotTime of occupiedTimes) {
+        const slotId = makeSlotDocId(appointment.professionalId, appointment.date, slotTime);
+        const slotRef = doc(db, 'bookedSlots', slotId);
+        const snap = await tx.get(slotRef);
+        if (snap.exists() && (snap.data() as BookedSlot).appointmentId === appointment.id) {
+          existingSlotRefs.push(slotRef);
+        }
+      }
+      tx.update(doc(db, 'appointments', appointment.id), {
+        status: 'cancelled',
+        updatedAt: serverTimestamp(),
+      });
+      for (const ref of existingSlotRefs) {
+        tx.delete(ref);
+      }
     });
-    for (const slotTime of occupiedTimes) {
-      const slotId = makeSlotDocId(appointment.professionalId, appointment.date, slotTime);
-      batch.delete(doc(db, 'bookedSlots', slotId));
-    }
-    await batch.commit();
   } catch (err) {
     handleFirestoreError(err, OperationType.UPDATE, path);
   }
@@ -1421,18 +1527,26 @@ export async function markAppointmentNoShowAtomic(
   );
 
   try {
-    const batch = writeBatch(db);
-    batch.update(doc(db, 'appointments', appointment.id), {
-      status: 'cancelled',
-      diagnosis: diagnosisNote,
-      prescriptionSummary: settlementNote,
-      updatedAt: serverTimestamp(),
+    await runTransaction(db, async (tx) => {
+      const existingSlotRefs: ReturnType<typeof doc>[] = [];
+      for (const slotTime of occupiedTimes) {
+        const slotId = makeSlotDocId(appointment.professionalId, appointment.date, slotTime);
+        const slotRef = doc(db, 'bookedSlots', slotId);
+        const snap = await tx.get(slotRef);
+        if (snap.exists() && (snap.data() as BookedSlot).appointmentId === appointment.id) {
+          existingSlotRefs.push(slotRef);
+        }
+      }
+      tx.update(doc(db, 'appointments', appointment.id), {
+        status: 'cancelled',
+        diagnosis: diagnosisNote,
+        prescriptionSummary: settlementNote,
+        updatedAt: serverTimestamp(),
+      });
+      for (const ref of existingSlotRefs) {
+        tx.delete(ref);
+      }
     });
-    for (const slotTime of occupiedTimes) {
-      const slotId = makeSlotDocId(appointment.professionalId, appointment.date, slotTime);
-      batch.delete(doc(db, 'bookedSlots', slotId));
-    }
-    await batch.commit();
   } catch (err) {
     handleFirestoreError(err, OperationType.UPDATE, path);
   }
@@ -1469,63 +1583,83 @@ export async function rescheduleAppointmentAtomic(params: {
     makeSlotDocId(appointment.professionalId, appointment.date, t),
   );
   const newSlotIds = newTimes.map((t) => makeSlotDocId(appointment.professionalId, newDate, t));
-
-  // Verify every new slot that isn't already held by this same appointment
-  for (let i = 0; i < newSlotIds.length; i += 1) {
-    const slotId = newSlotIds[i];
-    if (oldSlotIds.includes(slotId)) continue;
-    const newSlotRef = doc(db, 'bookedSlots', slotId);
-    try {
-      const snap = await getDoc(newSlotRef);
-      if (snap.exists()) {
-        const st = (snap.data() as BookedSlot).status;
-        if (st === 'reserved' || st === 'blocked') {
-          throw new Error(st === 'blocked' ? 'SLOT_BLOCKED' : 'SLOT_TAKEN');
-        }
-      }
-    } catch (err) {
-      if (err instanceof Error && (err.message === 'SLOT_TAKEN' || err.message === 'SLOT_BLOCKED')) {
-        throw new Error(
-          err.message === 'SLOT_BLOCKED'
-            ? `El horario ${newTimes[i]} está bloqueado. Selecciona otro disponible.`
-            : `El horario ${newTimes[i]} ya está reservado. Selecciona otro disponible.`,
-        );
-      }
-      handleFirestoreError(err, OperationType.GET, `bookedSlots/${slotId}`);
-    }
-  }
+  const shopId = appointment.shopId || DEFAULT_SHOP_ID;
 
   try {
-    const batch = writeBatch(db);
-    batch.update(doc(db, 'appointments', appointment.id), {
-      date: newDate,
-      time: newTime,
-      modality: 'presencial' as Modality,
-      updatedAt: serverTimestamp(),
+    await runTransaction(db, async (tx) => {
+      const oldRefsToDelete: ReturnType<typeof doc>[] = [];
+      for (const oldId of oldSlotIds) {
+        if (newSlotIds.includes(oldId)) continue;
+        const oldRef = doc(db, 'bookedSlots', oldId);
+        const snap = await tx.get(oldRef);
+        if (snap.exists() && (snap.data() as BookedSlot).appointmentId === appointment.id) {
+          oldRefsToDelete.push(oldRef);
+        }
+      }
+
+      const newSlotActions: Array<{
+        slotRef: ReturnType<typeof doc>;
+        time: string;
+        exists: boolean;
+      }> = [];
+      for (let i = 0; i < newSlotIds.length; i += 1) {
+        const slotId = newSlotIds[i];
+        if (oldSlotIds.includes(slotId)) continue;
+        const newSlotRef = doc(db, 'bookedSlots', slotId);
+        const snap = await tx.get(newSlotRef);
+        if (snap.exists()) {
+          const st = (snap.data() as BookedSlot).status;
+          if (st === 'reserved' || st === 'blocked') {
+            throw new Error(
+              st === 'blocked' ? `SLOT_BLOCKED|${newTimes[i]}` : `SLOT_TAKEN|${newTimes[i]}`,
+            );
+          }
+        }
+        newSlotActions.push({ slotRef: newSlotRef, time: newTimes[i], exists: snap.exists() });
+      }
+
+      tx.update(doc(db, 'appointments', appointment.id), {
+        date: newDate,
+        time: newTime,
+        modality: 'presencial' as Modality,
+        updatedAt: serverTimestamp(),
+      });
+      for (const ref of oldRefsToDelete) {
+        tx.delete(ref);
+      }
+      for (const action of newSlotActions) {
+        if (action.exists) {
+          tx.update(action.slotRef, {
+            shopId,
+            patientUid: appointment.patientUid,
+            appointmentId: appointment.id,
+            status: 'reserved' as const,
+            updatedAt: serverTimestamp(),
+          });
+        } else {
+          tx.set(action.slotRef, {
+            shopId,
+            professionalId: appointment.professionalId,
+            date: newDate,
+            time: action.time,
+            patientUid: appointment.patientUid,
+            appointmentId: appointment.id,
+            status: 'reserved' as const,
+            createdAt: serverTimestamp(),
+            updatedAt: serverTimestamp(),
+          });
+        }
+      }
     });
-    for (const oldId of oldSlotIds) {
-      if (!newSlotIds.includes(oldId)) {
-        batch.delete(doc(db, 'bookedSlots', oldId));
-      }
-    }
-    for (let i = 0; i < newSlotIds.length; i += 1) {
-      const newId = newSlotIds[i];
-      if (!oldSlotIds.includes(newId)) {
-        batch.set(doc(db, 'bookedSlots', newId), {
-          shopId: appointment.shopId || DEFAULT_SHOP_ID,
-          professionalId: appointment.professionalId,
-          date: newDate,
-          time: newTimes[i],
-          patientUid: appointment.patientUid,
-          appointmentId: appointment.id,
-          status: 'reserved' as const,
-          createdAt: serverTimestamp(),
-          updatedAt: serverTimestamp(),
-        });
-      }
-    }
-    await batch.commit();
   } catch (err) {
+    if (err instanceof Error && (err.message.startsWith('SLOT_TAKEN|') || err.message.startsWith('SLOT_BLOCKED|'))) {
+      const [code, timeLabel] = err.message.split('|');
+      throw new Error(
+        code === 'SLOT_BLOCKED'
+          ? `El horario ${timeLabel} está bloqueado. Selecciona otro disponible.`
+          : `El horario ${timeLabel} ya está reservado. Selecciona otro disponible.`,
+      );
+    }
     handleFirestoreError(err, OperationType.UPDATE, `appointments/${appointment.id}`);
   }
 }
@@ -1635,10 +1769,10 @@ export async function sendAppointmentReminderEmail(params: {
         .filter(Boolean)
         .join('\n');
 
-  const confirmUrl =
-    typeof window !== 'undefined' && window.location.origin.startsWith('http')
-      ? `${window.location.origin}/?confirm=${encodeURIComponent(appointment.id)}&protocol=${encodeURIComponent(appointment.protocol)}`
-      : '';
+  const publicOrigin = resolvePublicAppOrigin();
+  const confirmUrl = publicOrigin
+    ? `${publicOrigin}/?confirm=${encodeURIComponent(appointment.id)}&protocol=${encodeURIComponent(appointment.protocol)}`
+    : '';
 
   const gmailUrl = buildGmailComposeUrl(
     appointment.patientEmail,
@@ -1649,9 +1783,11 @@ export async function sendAppointmentReminderEmail(params: {
   let delivered = false;
   let provider = 'none';
   try {
-    const resp = await fetch('/api/send-appointment-reminder', {
+    const headers = await buildApiHeaders();
+    const apiBase = resolveApiBaseUrl();
+    const resp = await fetch(`${apiBase}/api/send-appointment-reminder`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers,
       body: JSON.stringify({
         appointmentId: appointment.id,
         patientName: appointment.patientName,
@@ -1857,7 +1993,9 @@ export async function submitTokenRequest(params: {
   shopName?: string;
 }): Promise<SubmitTokenRequestResult> {
   const cleanName = sanitizeText(params.requesterName, LIMITS.personName);
-  const cleanEmail = sanitizeText(params.requesterEmail.toLowerCase(), LIMITS.email);
+  const effectiveEmail =
+    params.user?.email?.trim().toLowerCase() || params.requesterEmail.trim().toLowerCase();
+  const cleanEmail = sanitizeText(effectiveEmail, LIMITS.email);
   const cleanNote = sanitizeText(params.note, 300);
   const cleanShopId = sanitizeText(params.shopId || '', 128);
   const cleanShopName = sanitizeText(params.shopName || params.clinicName, LIMITS.clinicName);
@@ -1866,9 +2004,11 @@ export async function submitTokenRequest(params: {
   let emailProvider = 'none';
 
   try {
-    const resp = await fetch('/api/send-token-request', {
+    const headers = await buildApiHeaders(params.user);
+    const apiBase = resolveApiBaseUrl();
+    const resp = await fetch(`${apiBase}/api/send-token-request`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers,
       body: JSON.stringify({
         requesterName: cleanName,
         requesterEmail: cleanEmail,
